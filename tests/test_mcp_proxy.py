@@ -114,3 +114,31 @@ def test_tool_table_prediction(tmp_path):
     h.call("spin", seconds=0.1)
     (ev,) = h.close()
     assert ev.predicted.regime == Regime.CPU_TOOL
+
+
+def test_profile_predicts_after_history_and_is_shared(tmp_path):
+    profile = tmp_path / "profile.jsonl"
+    h = Harness(tmp_path, "--profile", str(profile))
+    for _ in range(4):
+        h.call("spin", seconds=0.3)
+    h.call("wait", seconds=0.3)
+    events = h.close()
+    assert [e.profile_key for e in events] == ["spin:seconds:0"] * 4 + ["wait:seconds:0"]
+    first, wait = events[0], events[-1]
+    assert first.predicted.regime == Regime.UNKNOWN and first.predicted.est_duration_ms is None
+    # A call's observation is recorded after its closing sample, off the relay path, so
+    # a call sent the instant the previous one returns may not see it yet. By the 4th
+    # spin, the first two are certainly recorded (MIN_N = 2).
+    fourth = events[3]
+    assert (fourth.predicted.regime, fourth.predicted.source) == (Regime.CPU_TOOL, "C")
+    assert fourth.predicted.est_duration_ms >= 250
+    # A different key has no history of its own; the tool-name fallback is per tool name.
+    assert wait.predicted.regime == Regime.UNKNOWN
+
+    # A second proxy process (a new agent session) starts warm from the shared log.
+    tmp2 = tmp_path / "second"
+    tmp2.mkdir()
+    h2 = Harness(tmp2, "--profile", str(profile))
+    h2.call("spin", seconds=0.1)
+    (ev,) = h2.close()
+    assert ev.predicted.regime == Regime.CPU_TOOL

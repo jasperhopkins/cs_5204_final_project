@@ -155,6 +155,8 @@ Monotonic stamps join with node-agent samples and eBPF events on the same node; 
 | 4 | Implement A+B+C online; tune thresholds; offline D, E, F experiments | Classifier + ablation results |
 | 5 | Overhead, portability, and contention evaluation; freeze the `StepEvent` API for Phase 2 | Phase 1 report section + stable API |
 
+**Progress (2026-10-05):** approach C (per-tool profiles shared through an append-only log), approach E (n-gram next-step model in a new event-bus collector), a replay evaluator, and a mock deployment with ground-truth checks are done. See [`phase1-progress-report.md`](phase1-progress-report.md). eBPF ground truth and a second harness remain.
+
 **Progress (2026-10-02):** week 1 is done. Parts of weeks 2–4 are done as well: the `/proc`, cgroup, PSI, NVML, and vLLM `/metrics` samplers; approaches A and B; and the first mini-SWE-agent traces. Not started yet: eBPF ground truth, approach C, the event bus, and a second harness. See §10.
 
 Suggested parallel workstreams for 4 people: (1) proxies and the event bus, (2) node agent and eBPF ground truth, (3) workloads, harnesses, and trace collection, (4) classifier and analysis.
@@ -207,7 +209,7 @@ Suggested parallel workstreams for 4 people: (1) proxies and the event bus, (2) 
 
 ### 10d. Next steps
 
-- Approach C (per-tool EWMA of duration and regime), keyed by the first token of the command for `bash` tools, since every call has the same tool name.
+- ~~Approach C (per-tool EWMA of duration and regime)~~ done 2026-10-05, keyed by the command's working programs (e.g. `bash:sed+python -m unittest`). Approach E and the event bus are done too; see the progress report.
 - eBPF ground truth (run by the user with root, or in a VM) to measure B's F1 properly, instead of relying on the separation seen in §10b.
 - Tool-heavier and I/O-heavy tasks (network-enabled retrieval, a local RAG corpus) to exercise `IO_TOOL` beyond trivial commands.
 - A second harness (SWE-agent or OpenHands) for the portability metric.

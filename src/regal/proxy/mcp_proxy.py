@@ -5,8 +5,10 @@ The harness launches this in place of the real MCP server::
     regal-mcp-proxy --session s1 -- python my_server.py --flag
 
 It spawns the server, relays newline-delimited JSON-RPC in both directions byte for
-byte, and emits one ``kind="tool"`` StepEvent per ``tools/call``. The server's process
-tree is sampled so each call also gets an observed regime (approach B).
+byte, and emits one ``kind="tool"`` StepEvent per ``tools/call``. Each call is
+predicted at dispatch (approach A, refined by the per-tool profile of approach C), and
+the server's process tree is sampled so it also gets an observed regime (approach B),
+which in turn updates the profile.
 
 stdout carries the protocol, so this module never prints; diagnostics go to stderr.
 """
@@ -26,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from regal.classify.join import observe
+from regal.classify.profile import ProfileStore, profile_key, refine
 from regal.classify.rules import predict_tool
 from regal.events import Phase, Regime, StepEvent, ToolInfo
 from regal.node.cgroup import container_cgroup, snapshot_cgroup
@@ -33,7 +36,7 @@ from regal.node.gpu import GpuSampler
 from regal.node.procfs import TreeSnapshot
 from regal.node.sampler import Sampler, tree_target
 from regal.sessions import SessionTracker
-from regal.sinks import EventSink, JsonlSink
+from regal.sinks import EventSink, JsonlSink, SocketSink, TeeSink
 
 # Sampler keys: the MCP server's process tree, and the extra cgroups where work runs.
 HARNESS = "harness"
@@ -62,11 +65,13 @@ class McpProxy:
         sink: EventSink,
         sampler: Sampler,
         sessions: SessionTracker | None = None,
+        profiles: ProfileStore | None = None,
     ) -> None:
         self.config = config
         self.sink = sink
         self.sampler = sampler
         self.sessions = sessions or SessionTracker()
+        self.profiles = profiles or ProfileStore()
         self.server_pid: int | None = None
         self.catalog: dict[str, dict[str, Any]] = {}  # tool name -> MCP tool definition
         self._pending: dict[Any, StepEvent] = {}  # JSON-RPC id -> in-flight tools/call
@@ -154,12 +159,14 @@ class McpProxy:
         name = params.get("name")
         args = params.get("arguments") or {}
         step_idx, prev_return = self.sessions.begin_step(self.config.session_id)
+        key = profile_key(name, args)
         ev = StepEvent(
             session_id=self.config.session_id,
             step_idx=step_idx,
             node_id=self.config.node_id,
             kind="tool",
             name=name,
+            profile_key=key,
             pids=[self.server_pid] if self.server_pid else [],
             prev_return=prev_return,
             tool=ToolInfo(
@@ -170,7 +177,9 @@ class McpProxy:
             ),
         )
         ev.mark(Phase.RECV)
-        ev.predicted = predict_tool(name or "", self.config.tool_table)
+        ev.predicted = refine(
+            predict_tool(name or "", self.config.tool_table), self.profiles.predict(key, name)
+        )
         self._pending[msg["id"]] = ev
         inflight = len(self._pending)
         for other in self._pending.values():
@@ -230,7 +239,18 @@ class McpProxy:
                 )
             else:
                 observe(ev, self.sampler.samples(HARNESS))
+            self._learn(ev)
         self.sink.emit(ev)
+
+    def _learn(self, ev: StepEvent) -> None:
+        """Approach C: fold the observed label into the profile. Calls that failed at the
+        protocol level, were cancelled, or overlapped others (shared samples) are skipped."""
+        obs, dur = ev.observed, ev.duration_ms()
+        if obs is None or dur is None or obs.regime == Regime.UNKNOWN:
+            return
+        if ev.tool.is_error or ev.tool.cancelled or ev.tool.concurrent > 1:
+            return
+        self.profiles.record(ev.profile_key, ev.name, obs.regime, dur, obs.cpu_ratio)
 
     def _record_catalog(self, result: dict[str, Any]) -> None:
         for tool in result.get("tools") or []:
@@ -293,6 +313,10 @@ def main() -> None:
     ap.add_argument("--container-runtime", default="podman")
     ap.add_argument("--interval-ms", type=float, default=20.0)
     ap.add_argument("--gpu", action="store_true", help="also sample NVML device utilization")
+    ap.add_argument(
+        "--profile", help="shared approach-C observation log (JSONL); default: in memory"
+    )
+    ap.add_argument("--bus", help="also publish events to this collector socket")
     ap.add_argument("server_cmd", nargs=argparse.REMAINDER)
     args = ap.parse_args()
     cmd = args.server_cmd[1:] if args.server_cmd[:1] == ["--"] else args.server_cmd
@@ -312,7 +336,10 @@ def main() -> None:
         interval_s=args.interval_ms / 1000,
         gpu=GpuSampler.try_create() if args.gpu else None,
     )
-    proxy = McpProxy(config, JsonlSink(args.events), sampler)
+    sink: EventSink = JsonlSink(args.events)
+    if args.bus:
+        sink = TeeSink(sink, SocketSink(args.bus))
+    proxy = McpProxy(config, sink, sampler, profiles=ProfileStore(args.profile))
 
     async def amain() -> int:
         loop = asyncio.get_running_loop()

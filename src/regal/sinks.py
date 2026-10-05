@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import socket
+import sys
 import threading
+import time
 from pathlib import Path
 from typing import Protocol
 
@@ -34,3 +37,66 @@ class JsonlSink:
         line = json.dumps(event.to_dict(), separators=(",", ":"))
         with self._lock, self.path.open("a") as f:
             f.write(line + "\n")
+
+
+class TeeSink:
+    def __init__(self, *sinks: EventSink) -> None:
+        self.sinks = sinks
+
+    def emit(self, event: StepEvent) -> None:
+        for sink in self.sinks:
+            sink.emit(event)
+
+
+class SocketSink:
+    """Publishes events as JSON lines to the collector's Unix socket (the event bus).
+
+    Fire and forget: a missing or slow collector never blocks or breaks a proxy.
+    Events are dropped while it is unreachable, and a reconnect is tried at most
+    once per ``retry_s``. The JSONL sink stays the durable record.
+    """
+
+    def __init__(self, path: str | Path, timeout_s: float = 0.2, retry_s: float = 1.0) -> None:
+        self.path = str(path)
+        self.timeout_s = timeout_s
+        self.retry_s = retry_s
+        self.dropped = 0
+        self._sock: socket.socket | None = None
+        self._next_try = 0.0
+        self._lock = threading.Lock()
+
+    def _connect(self) -> socket.socket | None:
+        now = time.monotonic()
+        if now < self._next_try:
+            return None
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(self.timeout_s)
+            sock.connect(self.path)
+            return sock
+        except OSError:
+            self._next_try = now + self.retry_s
+            return None
+
+    def emit(self, event: StepEvent) -> None:
+        data = (json.dumps(event.to_dict(), separators=(",", ":")) + "\n").encode()
+        with self._lock:
+            if self._sock is None:
+                self._sock = self._connect()
+            if self._sock is not None:
+                try:
+                    self._sock.sendall(data)
+                    return
+                except OSError:
+                    self._sock.close()
+                    self._sock = None
+                    self._next_try = time.monotonic() + self.retry_s
+            self.dropped += 1
+            if self.dropped == 1:
+                print(f"regal: event bus {self.path} unreachable; dropping", file=sys.stderr)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._sock is not None:
+                self._sock.close()
+                self._sock = None
