@@ -1,0 +1,50 @@
+[project]
+name = "regal"
+version = "0.1.0"
+description = "REGAL: regime-, governance-, and locality-aware scheduler for agentic LLM workloads"
+readme = "README.md"
+authors = [
+    { name = "Jasper Hopkins", email = "jasperhopkins@vt.edu" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28.1",
+    "starlette>=1.7.0",
+    "uvicorn>=0.54.0",
+]
+
+[project.optional-dependencies]
+gpu = [
+    "nvidia-ml-py>=13.615.71",
+]
+agents = [
+    "mcp>=2.2.0",
+    "mini-swe-agent>=2.4.6",
+]
+
+[build-system]
+requires = ["uv_build>=0.12.22,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "mcp>=2.2.0",
+    "pytest>=9.1.1",
+    "pytest-asyncio>=1.4.0",
+    "ruff>=0.16.10",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[project.scripts]
+regal-llm-proxy = "regal.proxy.__main__:main"
+regal-mcp-proxy = "regal.proxy.mcp_proxy:main"
