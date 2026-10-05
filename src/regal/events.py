@@ -55,6 +55,10 @@ class Prediction:
     regime: Regime
     confidence: float
     est_duration_ms: float | None = None
+    # Which approach produced the regime: "A" (call-type rules) or "C" (per-tool profile);
+    # None when nothing could be predicted. (Approach E's next-step predictions are in
+    # the collector's records, not here.)
+    source: str | None = None
 
 
 @dataclass(slots=True)
@@ -105,6 +109,8 @@ class StepEvent:
     node_id: str
     kind: StepKind
     name: str | None = None  # tool name, or the endpoint path for LLM calls
+    # History key for approaches C and E, e.g. "bash:pytest" or "llm:<model>".
+    profile_key: str | None = None
     llm_target: LlmTarget | None = None
     pids: list[int] = field(default_factory=list)
     stamps: dict[Phase, Stamp] = field(default_factory=dict)

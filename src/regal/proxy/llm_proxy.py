@@ -20,6 +20,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+from regal.classify.profile import ProfileStore, llm_key, refine
 from regal.classify.rules import predict_llm
 from regal.events import LlmInfo, LlmTarget, Phase, StepEvent
 from regal.sessions import SESSION_HEADERS, SessionTracker, session_id_from
@@ -53,8 +54,10 @@ def create_app(
     sink: EventSink,
     client: httpx.AsyncClient | None = None,
     sessions: SessionTracker | None = None,
+    profiles: ProfileStore | None = None,
 ) -> Starlette:
     sessions = sessions or SessionTracker()
+    profiles = profiles or ProfileStore()
     owns_client = client is None
     if client is None:
         client = httpx.AsyncClient(
@@ -65,6 +68,9 @@ def create_app(
     def finish(event: StepEvent) -> None:
         ret = event.mark(Phase.RETURN)
         sessions.end_step(event.session_id, ret)
+        # Approach C: only completed, successful calls train the duration estimate.
+        if event.llm.status_code == 200 and Phase.LAST_BYTE in event.stamps:
+            profiles.record(event.profile_key, "llm", event.predicted.regime, event.duration_ms())
         sink.emit(event)
 
     async def handle(request: Request) -> Response:
@@ -88,7 +94,6 @@ def create_app(
             llm=LlmInfo(),
         )
         event.mark(Phase.RECV)
-        event.predicted = predict_llm(config.llm_target)
 
         payload = _parse_json(body)
         if isinstance(payload, dict):
@@ -99,6 +104,10 @@ def create_app(
                 opts.setdefault("include_usage", True)
                 payload["stream_options"] = opts
                 body = json.dumps(payload).encode()
+        event.profile_key = llm_key(event.llm.model)
+        event.predicted = refine(
+            predict_llm(config.llm_target), profiles.predict(event.profile_key, "llm")
+        )
 
         upstream_req = client.build_request(
             "POST", "/" + path, params=request.query_params, headers=headers, content=body

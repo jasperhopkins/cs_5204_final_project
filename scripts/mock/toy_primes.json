@@ -1,0 +1,56 @@
+{
+  "model": "mock/scripted-coder",
+  "description": "Scripted solution of tasks/toy_primes for the mock deployment. 'expect' is the ground-truth regime of the command.",
+  "replies": [
+    {
+      "thought": "List the task directory.",
+      "command": "ls -la",
+      "expect": "IO_TOOL"
+    },
+    {
+      "thought": "Run the tests to see what fails.",
+      "command": "cd /work && python -m unittest -v",
+      "expect": "CPU_TOOL"
+    },
+    {
+      "thought": "Read the implementation.",
+      "command": "cat primes.py",
+      "expect": "IO_TOOL"
+    },
+    {
+      "thought": "is_prime misses squares (i * i < n) and count_primes excludes limit. Rewrite the file.",
+      "command": "cat <<'EOF' > /work/primes.py\n\"\"\"Prime utilities.\"\"\"\n\n\ndef is_prime(n: int) -> bool:\n    if n < 2:\n        return False\n    i = 2\n    while i * i <= n:\n        if n % i == 0:\n            return False\n        i += 1\n    return True\n\n\ndef count_primes(limit: int) -> int:\n    \"\"\"Number of primes p with p <= limit.\"\"\"\n    return sum(1 for k in range(limit + 1) if is_prime(k))\nEOF",
+      "expect": "IO_TOOL"
+    },
+    {
+      "thought": "Re-run the tests.",
+      "command": "cd /work && python -m unittest -v",
+      "expect": "CPU_TOOL"
+    },
+    {
+      "thought": "Wait for the (simulated) package mirror before checking dependencies; this is pure waiting.",
+      "command": "sleep 1.5; echo mirror-unreachable",
+      "expect": "IO_TOOL"
+    },
+    {
+      "thought": "Benchmark is_prime to make sure the fix did not slow it down.",
+      "command": "cd /work && python -c 'from primes import count_primes; import time; t=time.time(); count_primes(300000); print(round(time.time()-t, 2))'",
+      "expect": "CPU_TOOL"
+    },
+    {
+      "thought": "Look at the fixed loop once more.",
+      "command": "nl -ba primes.py | sed -n '4,12p'",
+      "expect": "IO_TOOL"
+    },
+    {
+      "thought": "Final quiet test run.",
+      "command": "cd /work && python -m unittest -q test_primes",
+      "expect": "CPU_TOOL"
+    },
+    {
+      "thought": "All tests pass; submit.",
+      "command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT",
+      "expect": "IO_TOOL"
+    }
+  ]
+}

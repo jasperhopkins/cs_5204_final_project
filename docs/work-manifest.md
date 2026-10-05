@@ -2,6 +2,7 @@
 
 Snapshot of everything built so far for Deliverable 1, the runtime regime classifier. As of 2026-10-02.
 The plan and measured findings are in [`phase1-regime-classifier-plan.md`](phase1-regime-classifier-plan.md), especially §10.
+Work after this snapshot (approaches C and E, event bus, mock deployment) is in [`phase1-progress-report.md`](phase1-progress-report.md).
 
 ## 1. Summary
 

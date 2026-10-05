@@ -14,6 +14,10 @@ from pathlib import Path
 PROC = Path("/proc")
 CLK_TCK = os.sysconf("SC_CLK_TCK")
 
+# Reading /proc/<pid>/* races with process exit: a vanished pid gives ENOENT, but one
+# that exits between open() and read() gives ESRCH (ProcessLookupError).
+GONE = (FileNotFoundError, ProcessLookupError, PermissionError)
+
 
 @dataclass(slots=True)
 class ProcStat:
@@ -29,7 +33,7 @@ def read_stat(pid: int, tid: int | None = None) -> ProcStat | None:
     path = PROC / str(pid) / "stat" if tid is None else PROC / str(pid) / "task" / str(tid) / "stat"
     try:
         raw = path.read_text()
-    except (FileNotFoundError, ProcessLookupError, PermissionError):
+    except GONE:
         return None
     # comm may contain spaces and parens; fields resume after the last ')'.
     fields = raw[raw.rindex(")") + 2 :].split()
@@ -43,7 +47,7 @@ def thread_states(pid: int) -> Counter[str]:
     states: Counter[str] = Counter()
     try:
         tids = os.listdir(PROC / str(pid) / "task")
-    except (FileNotFoundError, PermissionError):
+    except GONE:
         return states
     for tid in tids:
         st = read_stat(pid, int(tid))
@@ -56,7 +60,7 @@ def read_io(pid: int) -> dict[str, int]:
     """rchar/wchar (all I/O incl. sockets and pipes) and read_bytes/write_bytes (disk)."""
     try:
         lines = (PROC / str(pid) / "io").read_text().splitlines()
-    except (FileNotFoundError, PermissionError):
+    except GONE:
         return {}
     out = {}
     for line in lines:
@@ -73,7 +77,7 @@ def read_ctx_switches(pid: int) -> tuple[int, int]:
                 vol = int(line.split()[1])
             elif line.startswith("nonvoluntary_ctxt_switches:"):
                 invol = int(line.split()[1])
-    except (FileNotFoundError, PermissionError):
+    except GONE:
         pass
     return vol, invol
 
@@ -83,14 +87,14 @@ def children(pid: int) -> list[int]:
     kids: list[int] = []
     try:
         tids = os.listdir(PROC / str(pid) / "task")
-    except (FileNotFoundError, PermissionError):
+    except GONE:
         return kids
     for tid in tids:
         try:
             kids.extend(
                 int(c) for c in (PROC / str(pid) / "task" / tid / "children").read_text().split()
             )
-        except (FileNotFoundError, PermissionError):
+        except GONE:
             continue
     return kids
 

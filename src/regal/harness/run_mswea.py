@@ -67,6 +67,10 @@ def run_one(args: argparse.Namespace, session: str, task: str, model_name: str) 
         events_path=str(out / "tool_events.jsonl"),
         catalog_path=str(out / "tool_catalog.json"),
         setup_dir=str(args.task_dir) if args.task_dir else None,
+        proxy_args=[
+            *(["--profile", str(args.profile)] if args.profile else []),
+            *(["--bus", str(args.bus)] if args.bus else []),
+        ],
     )
     agent_cfg = {k: v for k, v in base["agent"].items() if k != "mode"}
     agent = DefaultAgent(
@@ -137,6 +141,12 @@ def main() -> None:
         "auto: text for Qwen2.5-Coder models, otherwise toolcall",
     )
     ap.add_argument("--network", action="store_true", help="allow container network access")
+    ap.add_argument(
+        "--profile",
+        type=Path,
+        help="approach-C observation log shared by the MCP proxies (and the LLM proxy)",
+    )
+    ap.add_argument("--bus", type=Path, help="collector socket the MCP proxies publish to")
     args = ap.parse_args()
 
     task = args.task or (args.task_dir / "TASK.md").read_text()

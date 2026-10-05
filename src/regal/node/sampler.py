@@ -51,6 +51,7 @@ class Sampler:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self.errors = 0  # snapshots that raised; that target skips one tick
 
     def watch(self, key: Hashable, snapshot: SnapshotFn | None = None) -> None:
         """Start sampling a target. With no ``snapshot``, ``key`` is a pid whose
@@ -78,7 +79,11 @@ class Sampler:
             keys = [key] if key is not None else list(self._targets)
             fns = {k: self._targets[k][0] for k in keys if k in self._targets}
         for k, fn in fns.items():
-            snap = fn()
+            try:
+                snap = fn()
+            except Exception:  # never let one bad read kill the sampling thread
+                self.errors += 1
+                continue
             if snap is None:
                 continue
             with self._lock:

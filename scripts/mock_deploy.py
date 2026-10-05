@@ -1,0 +1,521 @@
+r"""Mock deployment: the full Phase 1 stack on one node, driven by a scripted LLM.
+
+    uv run python scripts/mock_deploy.py [--sequential 3] [--parallel 2]
+
+Starts, as separate processes, exactly what a real deployment runs, except that vLLM
+is replaced by ``regal-mock-llm`` (no GPU needed):
+
+    mini-SWE-agent ──► regal-llm-proxy ──► regal-mock-llm (scripted replies)
+          │                 │ --profile, --bus
+          └──► regal-mcp-proxy ──► bash_server ──podman exec──► task container
+                    │ --profile, --bus                             (--network=none)
+                    ▼
+               regal-collector (approach E) ──► merged.jsonl
+
+Sessions run first one after another (profiles warm up), then concurrently (session
+isolation, per-container attribution under contention). Every scripted reply carries
+the ground-truth regime of its command, so the driver checks each component's output
+and exits non-zero if any check fails. Everything lands in ``traces/mock-<time>/``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+import httpx
+
+from regal.analysis.timeline import regime_totals
+from regal.classify.profile import MIN_N, command_key
+from regal.events import Phase, Regime, StepEvent
+
+ROOT = Path(__file__).resolve().parent.parent
+ORDER = [Phase.RECV, Phase.FORWARD, Phase.FIRST_BYTE, Phase.LAST_BYTE, Phase.RETURN]
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def podman_containers() -> set[str]:
+    out = subprocess.run(["podman", "ps", "-q"], capture_output=True, text=True, check=True)
+    return set(out.stdout.split())
+
+
+class Service:
+    def __init__(self, name: str, argv: list[str], log_dir: Path) -> None:
+        self.name = name
+        self.log = (log_dir / f"{name}.log").open("w")
+        self.proc = subprocess.Popen(argv, stdout=self.log, stderr=subprocess.STDOUT, cwd=ROOT)
+
+    def stop(self) -> int:
+        if self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGTERM)
+            try:
+                self.proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.log.close()
+        return self.proc.returncode
+
+
+def wait_until(pred, what: str, timeout: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if pred():
+                return
+        except Exception:
+            pass
+        time.sleep(0.2)
+    raise SystemExit(f"timed out waiting for {what}")
+
+
+def load_events(path: Path) -> list[StepEvent]:
+    if not path.exists():
+        return []
+    return [StepEvent.from_dict(json.loads(line)) for line in path.read_text().splitlines()]
+
+
+class Checks:
+    def __init__(self) -> None:
+        self.rows: list[tuple[bool, str, str]] = []
+
+    def add(self, ok: bool, name: str, detail: str = "") -> None:
+        self.rows.append((bool(ok), name, detail))
+
+    @property
+    def ok(self) -> bool:
+        return all(ok for ok, _, _ in self.rows)
+
+    def render(self) -> str:
+        return "\n".join(
+            f"  [{'PASS' if ok else 'FAIL'}] {name}" + (f": {detail}" if detail else "")
+            for ok, name, detail in self.rows
+        )
+
+
+def ms(a, b) -> float:
+    return (b.mono_ns - a.mono_ns) / 1e6
+
+
+def validate(out: Path, script: dict, seq: list[str], par: list[str], lines: list[str]) -> Checks:
+    c = Checks()
+    replies = script["replies"]
+    expect = [Regime(r["expect"]) for r in replies]
+    keys = [f"bash:{command_key(r['command'])}" for r in replies]
+    sessions = seq + par
+    llm_all = load_events(out / "llm_events.jsonl")
+    tools = {
+        s: sorted(load_events(out / s / "tool_events.jsonl"), key=lambda e: e.step_idx)
+        for s in sessions
+    }
+    llms = {
+        s: sorted((e for e in llm_all if e.session_id == s), key=lambda e: e.step_idx)
+        for s in sessions
+    }
+
+    # 1. Agent outcomes
+    missing = {"exit_status": "no result.json", "solved": None}
+    results = {
+        s: json.loads(p.read_text()) if (p := out / s / "result.json").exists() else missing
+        for s in sessions
+    }
+    bad = {
+        s: (r["exit_status"], r["solved"])
+        for s, r in results.items()
+        if not (r["solved"] is True and r["exit_status"] == "Submitted")
+    }
+    c.add(
+        not bad,
+        "every session submitted and passed check.sh",
+        str(bad) if bad else f"{len(sessions)}/{len(sessions)}",
+    )
+
+    # 2. Step accounting: one LLM and one tool event per scripted reply, numbered 0..n-1
+    n = len(replies)
+    counts = {s: (len(llms[s]), len(tools[s])) for s in sessions}
+    c.add(
+        all(v == (n, n) for v in counts.values()),
+        "one LLM + one tool event per step",
+        f"expected ({n}, {n}) per session, got {set(counts.values())}",
+    )
+    contiguous = all(
+        [e.step_idx for e in evs] == list(range(len(evs)))
+        for d in (llms, tools)
+        for evs in d.values()
+    )
+    c.add(contiguous, "step indices contiguous per session and proxy")
+
+    # 3. Relay correctness: the commands the MCP proxy saw are the scripted ones, in order
+    seen_keys = {s: [e.profile_key for e in tools[s]] for s in sessions}
+    c.add(all(v == keys for v in seen_keys.values()), "tool calls match the script in order")
+
+    # 4. Timestamps
+    every = [e for s in sessions for e in llms[s] + tools[s]]
+    unordered = [
+        e
+        for e in every
+        if [e.stamps[p].mono_ns for p in ORDER] != sorted(e.stamps[p].mono_ns for p in ORDER)
+    ]
+    c.add(
+        not unordered,
+        "stamps ordered RECV<=FORWARD<=FIRST_BYTE<=LAST_BYTE<=RETURN",
+        f"{len(every) - len(unordered)}/{len(every)} events",
+    )
+
+    # 5. Approach B (observed) vs ground truth
+    confusion: Counter[tuple[str, str]] = Counter()
+    mismatches = []
+    for s in sessions:
+        for e, want in zip(tools[s], expect, strict=False):
+            got = e.observed.regime if e.observed else Regime.UNKNOWN
+            confusion[(str(want), str(got))] += 1
+            if got != want:
+                mismatches.append(
+                    f"{s}#{e.step_idx} {e.profile_key} want {want} got {got} "
+                    f"cpu={e.observed.cpu_ratio if e.observed else None}"
+                )
+    total = sum(confusion.values())
+    correct = sum(v for (w, g), v in confusion.items() if w == g)
+    c.add(
+        correct == total,
+        "approach B labels match ground truth",
+        f"{correct}/{total}" + (f"; {mismatches[:4]}" if mismatches else ""),
+    )
+
+    # 6. Approach A on LLM steps + LLM accounting
+    llm_ok = all(
+        e.predicted.regime == Regime.GPU_INFER
+        and e.llm.status_code == 200
+        and e.llm.prompt_tokens
+        and e.llm.completion_tokens
+        and e.llm.finish_reason == "stop"
+        for e in every
+        if e.kind == "llm"
+    )
+    c.add(llm_ok, "LLM steps: GPU_INFER, 200, tokens and finish_reason recorded")
+    warm = [e for s in sessions for e in llms[s][1:]]
+    cache_frac = [e.llm.cached_tokens / e.llm.prompt_tokens for e in warm]
+    c.add(
+        all(f > 0 for f in cache_frac),
+        "prefix-cache hits reported after the first call",
+        f"median cached {100 * statistics.median(cache_frac):.0f}% of prompt",
+    )
+
+    # 7. Approach C predictions at dispatch. A key needs MIN_N observations, and some
+    # commands occur once per episode, so profiles are warm from session MIN_N on.
+    later = sessions[1:]
+    warmed = sessions[MIN_N:]
+    preds = [(e.predicted, want) for s in warmed for e, want in zip(tools[s], expect, strict=False)]
+    covered = [(p, w) for p, w in preds if p.regime != Regime.UNKNOWN]
+    acc = sum(p.regime == w for p, w in covered) / max(1, len(covered))
+    c.add(
+        len(covered) == len(preds) and acc >= 0.95,
+        f"approach C predicts every tool step once warmed (sessions {MIN_N}+)",
+        f"coverage {len(covered)}/{len(preds)}, accuracy {acc:.2f}",
+    )
+    first = [e.predicted for e in tools[seq[0]]]
+    c.add(
+        first[0].regime == Regime.UNKNOWN,
+        "cold start falls back to UNKNOWN (approach A)",
+        f"first session: {sum(p.regime != Regime.UNKNOWN for p in first)}/{len(first)} "
+        "steps predicted (keys repeat within the session)",
+    )
+    ape_tool = [
+        abs(e.predicted.est_duration_ms - e.duration_ms()) / e.duration_ms()
+        for s in later
+        for e in tools[s]
+        if e.predicted.est_duration_ms
+    ]
+    ape_llm = [
+        abs(e.predicted.est_duration_ms - e.duration_ms()) / e.duration_ms()
+        for s in later
+        for e in llms[s]
+        if e.predicted.est_duration_ms
+    ]
+    c.add(
+        bool(ape_tool) and bool(ape_llm),
+        "duration estimates attached at dispatch",
+        f"median APE tool {100 * statistics.median(ape_tool):.0f}%, "
+        f"llm {100 * statistics.median(ape_llm):.0f}%",
+    )
+
+    # 8. Collector (bus + approach E)
+    merged = [json.loads(line) for line in (out / "merged.jsonl").read_text().splitlines()]
+    merged = [r for r in merged if r["event"]["session_id"] in sessions]  # drop the preflight
+    by_session = Counter(r["event"]["session_id"] for r in merged)
+    c.add(
+        all(by_session[s] == 2 * n for s in sessions) and len(merged) == len(every),
+        "collector received every event over the bus",
+        f"{len(merged)} records, {len(every)} events",
+    )
+    hits = lead = total_e = 0
+    llm_next_ape = []
+    for s in later:
+        recs = sorted(
+            (r for r in merged if r["event"]["session_id"] == s),
+            key=lambda r: r["event"]["stamps"]["recv"]["mono_ns"],
+        )
+        for i, r in enumerate(recs):
+            nxt_step = recs[i + 1] if i + 1 < len(recs) else None
+            if r["next"] and nxt_step and nxt_step["event"]["kind"] == "llm":
+                ev = StepEvent.from_dict(nxt_step["event"])
+                llm_next_ape.append(
+                    abs(r["next"]["est_duration_ms"] - ev.duration_ms()) / ev.duration_ms()
+                )
+            if r["event"]["kind"] != "tool" or not r["next_tool"]:
+                continue
+            nxt = next((x for x in recs[i + 1 :] if x["event"]["kind"] == "tool"), None)
+            if nxt is None:
+                continue
+            total_e += 1
+            obs = nxt["event"]["observed"]["regime"]
+            hits += r["next_tool"]["regime"] == obs
+            lead += nxt["event"]["stamps"]["recv"]["mono_ns"] > r["collected"]["mono_ns"]
+    c.add(
+        total_e > 0 and hits / total_e >= 0.9,
+        "approach E predicts the next tool's regime",
+        f"{hits}/{total_e} correct; {lead}/{total_e} made before that tool was dispatched",
+    )
+    c.add(
+        bool(llm_next_ape),
+        "collector estimates the next LLM call's duration (model + previous tool)",
+        f"median APE {100 * statistics.median(llm_next_ape):.0f}% (n={len(llm_next_ape)})",
+    )
+
+    # 9. Concurrency: parallel sessions overlapped, and stayed separate
+    if len(par) > 1:
+        spans = [
+            (llms[s][0].stamps[Phase.RECV].wall_ns, tools[s][-1].stamps[Phase.RETURN].wall_ns)
+            for s in par
+        ]
+        overlap = min(b for _, b in spans) - max(a for a, _ in spans)
+        c.add(overlap > 0, "parallel sessions overlapped in time", f"{overlap / 1e9:.1f} s")
+
+    # 10. Overheads
+    llm_fwd = [ms(e.stamps[Phase.RECV], e.stamps[Phase.FORWARD]) for e in every if e.kind == "llm"]
+    mcp_fwd = [ms(e.stamps[Phase.RECV], e.stamps[Phase.FORWARD]) for e in every if e.kind == "tool"]
+    c.add(
+        statistics.median(llm_fwd) < 2 and statistics.median(mcp_fwd) < 2,
+        "proxy-added latency < 2 ms (median RECV->FORWARD)",
+        f"llm {statistics.median(llm_fwd):.2f} ms, mcp {statistics.median(mcp_fwd):.2f} ms",
+    )
+
+    # 11. Process hygiene
+    for line in lines:
+        c.add("FAIL" not in line, line.split(":")[0], line.split(":", 1)[1].strip())
+    return c
+
+
+def summary(out: Path, sessions: list[str]) -> str:
+    rows = [
+        f"{'session':12} {'wall_s':>7} {'GPU_INFER':>9} {'CPU_TOOL':>9} {'IO_TOOL':>9} {'ORCH':>6}"
+    ]
+    llm_all = load_events(out / "llm_events.jsonl")
+    for s in sessions:
+        evs = [e for e in llm_all if e.session_id == s] + load_events(out / s / "tool_events.jsonl")
+        evs.sort(key=lambda e: e.stamps[Phase.RECV].mono_ns)
+        totals, wall = regime_totals(evs)
+        rows.append(
+            f"{s:12} {wall / 1000:7.1f} "
+            + " ".join(
+                f"{100 * totals.get(k, 0) / wall:8.1f}%"
+                for k in ("GPU_INFER", "CPU_TOOL", "IO_TOOL")
+            )
+            + f" {100 * totals.get('ORCHESTRATION', 0) / wall:5.1f}%"
+        )
+    return "\n".join(rows)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--script", type=Path, default=ROOT / "scripts/mock/toy_primes.json")
+    ap.add_argument("--task-dir", type=Path, default=ROOT / "tasks/toy_primes")
+    ap.add_argument("--sequential", type=int, default=3)
+    ap.add_argument("--parallel", type=int, default=2)
+    ap.add_argument("--out", type=Path)
+    args = ap.parse_args()
+    if args.sequential < 2 or args.sequential + args.parallel <= MIN_N:
+        ap.error(f"need --sequential >= 2 and more than {MIN_N} sessions in total")
+
+    out = args.out or ROOT / "traces" / time.strftime("mock-%Y%m%d-%H%M%S")
+    out.mkdir(parents=True, exist_ok=True)
+    script = json.loads(args.script.read_text())
+    py = sys.executable
+    llm_port, proxy_port = free_port(), free_port()
+    sock, profile = out / "regal.sock", out / "profile.jsonl"
+    before = podman_containers()
+
+    services = [
+        Service(
+            "mock_llm",
+            [
+                py,
+                "-m",
+                "regal.harness.mock_llm",
+                "--script",
+                str(args.script),
+                "--port",
+                str(llm_port),
+            ],
+            out,
+        ),
+        Service(
+            "collector",
+            [
+                py,
+                "-m",
+                "regal.collector",
+                "--socket",
+                str(sock),
+                "--out",
+                str(out / "merged.jsonl"),
+            ],
+            out,
+        ),
+    ]
+    wait_until(lambda: sock.exists(), "collector socket")
+    services.append(
+        Service(
+            "llm_proxy",
+            [
+                py,
+                "-m",
+                "regal.proxy",
+                "--upstream",
+                f"http://127.0.0.1:{llm_port}",
+                "--port",
+                str(proxy_port),
+                "--events",
+                str(out / "llm_events.jsonl"),
+                "--profile",
+                str(profile),
+                "--bus",
+                str(sock),
+            ],
+            out,
+        )
+    )
+    base = f"http://127.0.0.1:{proxy_port}/v1"
+    wait_until(lambda: httpx.get(f"{base}/models").status_code == 200, "LLM proxy")
+    # Preflight: one completion through proxy -> mock, so a broken upstream fails fast
+    # instead of inside LiteLLM's retry loop. Uses its own session id.
+    model = httpx.get(f"{base}/models").json()["data"][0]["id"]
+    pre = httpx.post(
+        f"{base}/chat/completions",
+        json={"model": model, "messages": [{"role": "user", "content": "preflight"}]},
+        headers={"x-regal-session": "preflight"},
+        timeout=30,
+    )
+    if pre.status_code != 200:
+        for svc in services:
+            svc.stop()
+        raise SystemExit(f"preflight completion failed: {pre.status_code} {pre.text[:300]}")
+
+    common = [
+        "--task-dir",
+        str(args.task_dir),
+        "--llm-proxy",
+        base,
+        "--actions",
+        "text",
+        "--out",
+        str(out),
+        "--profile",
+        str(profile),
+        "--bus",
+        str(sock),
+        "--step-limit",
+        str(len(script["replies"]) + 5),
+    ]
+    runner = [py, "-m", "regal.harness.run_mswea"]
+    env = os.environ | {"MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT": "2"}
+    per_session_s = 300
+    seq = [f"seq-{i}" for i in range(args.sequential)]
+    par = [f"par-{i}" for i in range(args.parallel)]
+    t0 = time.monotonic()
+    hygiene: list[str] = []
+    try:
+        print(f"[mock] {out.relative_to(ROOT)}: {len(seq)} sequential sessions", flush=True)
+        log = (out / "runner.log").open("w")
+        try:
+            rc = subprocess.run(
+                [*runner, *common, "--session", "seq", "--repeat", str(len(seq))],
+                cwd=ROOT,
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                timeout=per_session_s * len(seq),
+            ).returncode
+        except subprocess.TimeoutExpired:
+            rc = "timeout"
+        hygiene.append(f"sequential runner exit: {'ok' if rc == 0 else f'FAIL {rc}'}")
+        print(f"[mock] {len(par)} concurrent sessions", flush=True)
+        procs = [
+            subprocess.Popen(
+                [*runner, *common, "--session", s],
+                cwd=ROOT,
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+            for s in par
+        ]
+        codes = []
+        for proc in procs:
+            try:
+                codes.append(proc.wait(timeout=per_session_s))
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                codes.append("timeout")
+        hygiene.append(f"concurrent runners exit: {'ok' if not any(codes) else f'FAIL {codes}'}")
+        log.close()
+    finally:
+        wall = time.monotonic() - t0
+        codes = {s.name: s.stop() for s in reversed(services)}
+    hygiene.append(
+        "services stopped cleanly: "
+        + ("ok" if all(c in (0, -signal.SIGTERM) for c in codes.values()) else f"FAIL {codes}")
+    )
+    left = podman_containers() - before
+    hygiene.append(f"no task containers left behind: {'ok' if not left else f'FAIL {left}'}")
+    if left:  # created by this run (e.g. a killed runner skipped its cleanup)
+        subprocess.run(["podman", "rm", "-f", "-t", "0", *left], capture_output=True)
+    hygiene.append(f"collector socket removed: {'ok' if not sock.exists() else 'FAIL'}")
+    dropped = [s.name for s in services if "unreachable" in (out / f"{s.name}.log").read_text()]
+    hygiene.append(f"no events dropped on the bus: {'ok' if not dropped else f'FAIL {dropped}'}")
+    logs = [out / "runner.log", *(out / f"{s.name}.log" for s in services)]
+    crashed = [f.name for f in logs if "Traceback" in f.read_text()]
+    hygiene.append(
+        f"no tracebacks in any component log: {'ok' if not crashed else f'FAIL {crashed}'}"
+    )
+
+    checks = validate(out, script, seq, par, hygiene)
+    report = (
+        f"REGAL mock deployment: {out.relative_to(ROOT)} ({wall:.0f} s, "
+        f"{len(seq)} sequential + {len(par)} concurrent sessions, "
+        f"{len(script['replies'])} steps each)\n\n"
+        f"{summary(out, seq + par)}\n\nChecks:\n{checks.render()}\n\n"
+        f"RESULT: {'PASS' if checks.ok else 'FAIL'}\n"
+    )
+    (out / "report.txt").write_text(report)
+    print(report)
+    sys.exit(0 if checks.ok else 1)
+
+
+if __name__ == "__main__":
+    os.environ.setdefault("PYTHONUNBUFFERED", "1")
+    main()

@@ -47,7 +47,7 @@ def _io_bytes(cg: Path) -> tuple[int, int]:
     rbytes = wbytes = 0
     try:
         lines = (cg / "io.stat").read_text().splitlines()
-    except FileNotFoundError:
+    except OSError:  # cgroup removed (ENOENT, or ENODEV mid-read)
         return 0, 0
     for line in lines:
         for part in line.split()[1:]:
@@ -64,7 +64,7 @@ def cgroup_pids(cg: Path) -> list[int]:
     for procs in [cg / "cgroup.procs", *cg.rglob("*/cgroup.procs")]:
         try:
             pids.extend(int(x) for x in procs.read_text().split())
-        except (FileNotFoundError, PermissionError):
+        except OSError:
             continue
     return pids
 
@@ -79,7 +79,7 @@ def snapshot_cgroup(path: str | Path) -> TreeSnapshot:
     snap = TreeSnapshot()
     try:
         snap.cpu_s = _cpu_usage_s(cg)
-    except FileNotFoundError:
+    except OSError:
         return snap  # cgroup is gone (container stopped)
     for pid in cgroup_pids(cg):
         snap.add_process(pid, with_cpu=False)
