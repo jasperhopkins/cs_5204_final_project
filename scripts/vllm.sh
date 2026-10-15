@@ -15,7 +15,7 @@ set -euo pipefail
 NAME=${VLLM_CONTAINER:-regal-vllm}
 # vllm 0.30.0 / torch 2.13 / CUDA 13.0, pinned by digest so the team runs one build.
 IMAGE=${VLLM_IMAGE:-docker.io/vllm/vllm-openai@sha256:8a69ffad015f138d7170c4ddc429e230a3bc1c1719f67e14324749df200a4b90}
-MODEL=${VLLM_MODEL:-Qwen/Qwen2.5-Coder-7B-Instruct-AWQ}
+MODEL=${VLLM_MODEL:-Qwen/Qwen2.5-Coder-3B-Instruct-AWQ}
 PORT=${VLLM_PORT:-8000}
 MAX_LEN=${VLLM_MAX_LEN:-16384}
 GPU_UTIL=${VLLM_GPU_UTIL:-0.85}

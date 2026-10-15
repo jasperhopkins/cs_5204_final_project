@@ -9,7 +9,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - Test: `uv run pytest`
   - Lint/format: `uv run ruff check . && uv run ruff format .`
   - Run the LLM proxy: `uv run regal-llm-proxy --upstream http://localhost:8000 --port 9000 [--remote]`
-  - vLLM (rootless Podman + CDI GPU, bound to 127.0.0.1:8000): `scripts/vllm.sh up|down|logs|status`. Default model is Qwen2.5-Coder-7B-Instruct-AWQ. On the 12 GB laptop GPU that leaves about 33k tokens of KV cache, so only about 2 concurrent requests at 16k context.
+  - vLLM (rootless Podman + CDI GPU, bound to 127.0.0.1:8000): `scripts/vllm.sh up|down|logs|status`. Default model is Qwen2.5-Coder-3B-Instruct-AWQ (about 2 GB of weights), sized for a 6 GB GPU; the earlier 7B default is still available with `VLLM_MODEL=Qwen/Qwen2.5-Coder-7B-Instruct-AWQ`.
   - Smoke test through the proxy: `uv run regal-llm-proxy --upstream http://127.0.0.1:8000 --inject-stream-usage &` then `uv run python scripts/smoke_llm.py [--stream]`
   - mini-SWE-agent behind both proxies (needs `uv sync --all-extras`, vLLM up, and the LLM proxy writing `traces/llm_events.jsonl`): `uv run python -m regal.harness.run_mswea --task-dir tasks/toy_primes --session S [--repeat N]`.
     - Agent commands run only inside a `--network=none` Podman container, through `regal.tools.bash_server` behind `regal-mcp-proxy --container`.
@@ -19,6 +19,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - Batch report: `uv run python -m regal.analysis.batch --prefix S`
   - Wrap an MCP stdio server: `uv run regal-mcp-proxy --session S --events traces/tool_events.jsonl -- <server cmd...>`
   - Event bus and approach E: `uv run regal-collector --socket traces/regal.sock --out traces/merged.jsonl`. Then pass `--bus traces/regal.sock` to the LLM proxy and to `run_mswea` (which forwards it to its MCP proxies). Add `--profile traces/profile.jsonl` to both to share approach-C profiles across processes.
+  - Full profiling run in one command (sync, sandbox image, vLLM, collector, LLM proxy, sessions, teardown, analysis into `traces/NAME/summary.txt`): `scripts/run_profiling.sh [--sessions 6 --parallel 2 --name NAME] [--mode mock]`. Reuses a healthy vLLM and leaves it running; stops it only if it started it (unless `--keep-vllm`).
   - Mock deployment (full stack with a scripted LLM instead of vLLM; no GPU needed; checks against ground truth): `uv run python scripts/mock_deploy.py [--sequential 3] [--parallel 2]`. Exits non-zero on any failed check. Report goes to `traces/mock-*/report.txt`.
   - Replay predictors over recorded runs: `uv run python -m regal.analysis.predict_eval --prefix S [--traces DIR --llm-events FILE]`
 - Phase 1 plan: `docs/phase1-regime-classifier-plan.md`.

@@ -179,6 +179,8 @@ Adding the 8 older `coder2` sessions, recorded before the work/harness split and
 
 ## 7. How to reproduce
 
+`scripts/run_profiling.sh` runs the whole real chain below in one command and writes `traces/NAME/summary.txt`; `--mode mock` runs the mock deployment instead. The individual steps:
+
 ```bash
 uv sync --all-extras
 uv run pytest                                            # 53 tests
