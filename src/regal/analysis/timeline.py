@@ -13,7 +13,7 @@ import argparse
 import json
 from collections import defaultdict
 from pathlib import Path
-
+from . import regal_stats
 from regal.events import Phase, Regime, StepEvent
 
 
@@ -66,6 +66,11 @@ def summarize(events: list[StepEvent]) -> str:
     rows = [
         f"{'#':>3} {'kind':4} {'name':22} {'ms':>8} {'gap_ms':>7} {'pred':9} {'obs':9} {'cpu':>5}"
     ]
+
+    num_cpu_tool = 0
+    num_io_tool = 0
+    num_gpu_tool = 0
+
     for i, (ev, gap) in enumerate(zip(events, _gaps(events), strict=True)):
         dur = ev.duration_ms() or 0.0
         obs = ev.observed
@@ -79,6 +84,20 @@ def summarize(events: list[StepEvent]) -> str:
             f"{(obs.regime if obs else '-'):9} "
             f"{'' if not obs or obs.cpu_ratio is None else f'{obs.cpu_ratio:5.2f}':>5}"
         )
+
+        # Collect data on observed types
+        if ev.predicted.regime == "GPU_INFER":
+            num_gpu_tool += 1 
+        if obs is not None and obs.regime == "CPU_TOOL":
+            num_cpu_tool += 1
+        elif obs is not None and obs.regime == "IO_TOOL":
+            num_io_tool += 1
+
+    # Generate Statistics
+    print(f"GPU: {num_gpu_tool}, CPU: {num_cpu_tool}, IO: {num_io_tool}")
+    regal_stats.generate_type_occurance_graph(num_gpu_tool, num_cpu_tool, num_io_tool)
+
+
     totals, wall = regime_totals(events)
     rows.append("")
     rows.append(f"end-to-end {wall / 1000:.1f} s over {len(events)} steps")
