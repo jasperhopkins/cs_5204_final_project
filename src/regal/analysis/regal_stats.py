@@ -23,3 +23,6 @@ def generate_type_occurance_graph(gpu, cpu, io):
     # 5. Clear the current figure memory (good practice when not using plt.show)
     plt.close()
 
+def generate_tool_prediction_accuracy():
+    print("Tool prediction accuracy graph generation not yet implemented")
+
