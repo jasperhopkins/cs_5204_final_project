@@ -79,7 +79,11 @@ class SocketSink:
             return None
 
     def emit(self, event: StepEvent) -> None:
-        data = (json.dumps(event.to_dict(), separators=(",", ":")) + "\n").encode()
+        self.send(event.to_dict())
+
+    def send(self, msg: dict) -> None:
+        """Publish any JSON object (the node agent's tool_start/tool_end messages)."""
+        data = (json.dumps(msg, separators=(",", ":")) + "\n").encode()
         with self._lock:
             if self._sock is None:
                 self._sock = self._connect()
@@ -93,7 +97,7 @@ class SocketSink:
                     self._next_try = time.monotonic() + self.retry_s
             self.dropped += 1
             if self.dropped == 1:
-                print(f"regal: event bus {self.path} unreachable; dropping", file=sys.stderr)
+                print(f"regal: socket {self.path} unreachable; dropping", file=sys.stderr)
 
     def close(self) -> None:
         with self._lock:

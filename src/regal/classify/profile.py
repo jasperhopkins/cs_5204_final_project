@@ -193,11 +193,11 @@ class Profiles:
         s = self.stats.get(key)
         if s is not None and s.n >= self.min_n:
             regime, share = s.majority()
-            return Prediction(regime, share * s.n / (s.n + 1), s.duration_ms, source="C")
+            return Prediction(regime, share * s.n / (s.n + 1), s.duration_ms, "C", s.cpu_ratio)
         coarse = s if s is not None else self.stats.get(f"name:{name}")
         if coarse is None:
             return None
-        return Prediction(Regime.UNKNOWN, 0.0, coarse.duration_ms, source=None)
+        return Prediction(Regime.UNKNOWN, 0.0, coarse.duration_ms, None, coarse.cpu_ratio)
 
 
 def refine(rule: Prediction, profile: Prediction | None) -> Prediction:
@@ -212,7 +212,9 @@ def refine(rule: Prediction, profile: Prediction | None) -> Prediction:
         Regime.IO_TOOL,
     ):
         return profile
-    return Prediction(rule.regime, rule.confidence, profile.est_duration_ms, rule.source)
+    return Prediction(
+        rule.regime, rule.confidence, profile.est_duration_ms, rule.source, profile.est_cpu_ratio
+    )
 
 
 class ProfileStore:

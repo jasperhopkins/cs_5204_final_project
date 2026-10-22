@@ -66,12 +66,14 @@ class McpProxy:
         sampler: Sampler,
         sessions: SessionTracker | None = None,
         profiles: ProfileStore | None = None,
+        node_agent: SocketSink | None = None,
     ) -> None:
         self.config = config
         self.sink = sink
         self.sampler = sampler
         self.sessions = sessions or SessionTracker()
         self.profiles = profiles or ProfileStore()
+        self.node_agent = node_agent  # tells the node agent which calls are in flight
         self.server_pid: int | None = None
         self.catalog: dict[str, dict[str, Any]] = {}  # tool name -> MCP tool definition
         self._pending: dict[Any, StepEvent] = {}  # JSON-RPC id -> in-flight tools/call
@@ -181,6 +183,14 @@ class McpProxy:
             predict_tool(name or "", self.config.tool_table), self.profiles.predict(key, name)
         )
         self._pending[msg["id"]] = ev
+        if self.node_agent is not None:
+            p = ev.predicted
+            self.node_agent.send({
+                "op": "tool_start", "session_id": ev.session_id, "step_idx": ev.step_idx,
+                "profile_key": key, "regime": str(p.regime), "est_cpu_ratio": p.est_cpu_ratio,
+                "est_duration_ms": p.est_duration_ms,
+                "cgroups": [str(c) for c in self.config.cgroups],
+            })  # fmt: skip
         inflight = len(self._pending)
         for other in self._pending.values():
             other.tool.concurrent = max(other.tool.concurrent, inflight)
@@ -240,7 +250,19 @@ class McpProxy:
             else:
                 observe(ev, self.sampler.samples(HARNESS))
             self._learn(ev)
+        self._report_end(ev)
         self.sink.emit(ev)
+
+    def _report_end(self, ev: StepEvent) -> None:
+        if self.node_agent is None:
+            return
+        obs = ev.observed
+        self.node_agent.send({
+            "op": "tool_end", "session_id": ev.session_id, "step_idx": ev.step_idx,
+            "regime": str(obs.regime) if obs else None,
+            "cpu_s": obs.cpu_s if obs else None,
+            "harness_cpu_s": obs.harness_cpu_s if obs else None,
+        })  # fmt: skip
 
     def _learn(self, ev: StepEvent) -> None:
         """Approach C: fold the observed label into the profile. Calls that failed at the
@@ -264,6 +286,7 @@ class McpProxy:
         """Server exited with calls still in flight: emit them as errors, unclassified."""
         for ev in self._pending.values():
             ev.tool.is_error = True
+            self._report_end(ev)
             self.sink.emit(ev)
         self._pending.clear()
 
@@ -317,6 +340,7 @@ def main() -> None:
         "--profile", help="shared approach-C observation log (JSONL); default: in memory"
     )
     ap.add_argument("--bus", help="also publish events to this collector socket")
+    ap.add_argument("--node-agent", help="report in-flight calls to this node agent socket")
     ap.add_argument("server_cmd", nargs=argparse.REMAINDER)
     args = ap.parse_args()
     cmd = args.server_cmd[1:] if args.server_cmd[:1] == ["--"] else args.server_cmd
@@ -339,7 +363,13 @@ def main() -> None:
     sink: EventSink = JsonlSink(args.events)
     if args.bus:
         sink = TeeSink(sink, SocketSink(args.bus))
-    proxy = McpProxy(config, sink, sampler, profiles=ProfileStore(args.profile))
+    proxy = McpProxy(
+        config,
+        sink,
+        sampler,
+        profiles=ProfileStore(args.profile),
+        node_agent=SocketSink(args.node_agent) if args.node_agent else None,
+    )
 
     async def amain() -> int:
         loop = asyncio.get_running_loop()

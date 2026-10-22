@@ -8,9 +8,10 @@ is replaced by ``regal-mock-llm`` (no GPU needed):
     mini-SWE-agent ──► regal-llm-proxy ──► regal-mock-llm (scripted replies)
           │                 │ --profile, --bus
           └──► regal-mcp-proxy ──► bash_server ──podman exec──► task container
-                    │ --profile, --bus                             (--network=none)
+                    │ --profile, --bus, --node-agent               (--network=none)
                     ▼
                regal-collector (approach E) ──► merged.jsonl
+               regal-node-agent (in-flight tool calls, node headroom)
 
 Sessions run first one after another (profiles warm up), then concurrently (session
 isolation, per-container attribution under contention). Every scripted reply carries
@@ -28,6 +29,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from pathlib import Path
@@ -81,6 +83,36 @@ def wait_until(pred, what: str, timeout: float = 30.0) -> None:
             pass
         time.sleep(0.2)
     raise SystemExit(f"timed out waiting for {what}")
+
+
+class NodeWatch:
+    """Polls the node agent while sessions run and keeps the peak in-flight calls."""
+
+    def __init__(self, url: str, interval_s: float = 0.1) -> None:
+        self.url = url
+        self.peak: Counter[str] = Counter()
+        self.peak_total = 0
+        self.polls = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, args=(interval_s,), daemon=True)
+        self._thread.start()
+
+    def _run(self, interval_s: float) -> None:
+        while not self._stop.wait(interval_s):
+            try:
+                inflight = httpx.get(self.url, timeout=2).json()["tools"]["inflight"]
+            except (httpx.HTTPError, KeyError, ValueError):
+                continue
+            self.polls += 1
+            counts = {r: v["count"] for r, v in inflight.items()}
+            self.peak_total = max(self.peak_total, sum(counts.values()))
+            for r, n in counts.items():
+                self.peak[r] = max(self.peak[r], n)
+
+    def stop(self) -> dict:
+        self._stop.set()
+        self._thread.join()
+        return httpx.get(self.url, timeout=2).json()
 
 
 def load_events(path: Path) -> list[StepEvent]:
@@ -357,6 +389,7 @@ def main() -> None:
     py = sys.executable
     llm_port, proxy_port = free_port(), free_port()
     sock, profile = out / "regal.sock", out / "profile.jsonl"
+    node_sock, node_port = out / "node.sock", free_port()
     before = podman_containers()
 
     services = [
@@ -387,7 +420,26 @@ def main() -> None:
             out,
         ),
     ]
+    services.append(
+        Service(
+            "node_agent",
+            [
+                py,
+                "-m",
+                "regal.node.agent",
+                "--port",
+                str(node_port),
+                "--socket",
+                str(node_sock),
+                "--interval",
+                "0.5",
+            ],
+            out,
+        )
+    )
+    node_url = f"http://127.0.0.1:{node_port}/v1/node"
     wait_until(lambda: sock.exists(), "collector socket")
+    wait_until(lambda: node_sock.exists() and httpx.get(node_url).status_code == 200, "node agent")
     services.append(
         Service(
             "llm_proxy",
@@ -438,6 +490,8 @@ def main() -> None:
         str(profile),
         "--bus",
         str(sock),
+        "--node-agent",
+        str(node_sock),
         "--step-limit",
         str(len(script["replies"]) + 5),
     ]
@@ -448,6 +502,8 @@ def main() -> None:
     par = [f"par-{i}" for i in range(args.parallel)]
     t0 = time.monotonic()
     hygiene: list[str] = []
+    watch = NodeWatch(node_url)
+    node_state: dict = {}
     try:
         print(f"[mock] {out.relative_to(ROOT)}: {len(seq)} sequential sessions", flush=True)
         log = (out / "runner.log").open("w")
@@ -485,6 +541,10 @@ def main() -> None:
         log.close()
     finally:
         wall = time.monotonic() - t0
+        try:
+            node_state = watch.stop()
+        except (httpx.HTTPError, ValueError):
+            pass
         codes = {s.name: s.stop() for s in reversed(services)}
     hygiene.append(
         "services stopped cleanly: "
@@ -495,13 +555,29 @@ def main() -> None:
     if left:  # created by this run (e.g. a killed runner skipped its cleanup)
         subprocess.run(["podman", "rm", "-f", "-t", "0", *left], capture_output=True)
     hygiene.append(f"collector socket removed: {'ok' if not sock.exists() else 'FAIL'}")
-    dropped = [s.name for s in services if "unreachable" in (out / f"{s.name}.log").read_text()]
-    hygiene.append(f"no events dropped on the bus: {'ok' if not dropped else f'FAIL {dropped}'}")
     logs = [out / "runner.log", *(out / f"{s.name}.log" for s in services)]
+    dropped = [f.name for f in logs if "unreachable" in f.read_text()]
+    hygiene.append(f"no events dropped on the bus: {'ok' if not dropped else f'FAIL {dropped}'}")
     crashed = [f.name for f in logs if "Traceback" in f.read_text()]
     hygiene.append(
         f"no tracebacks in any component log: {'ok' if not crashed else f'FAIL {crashed}'}"
     )
+
+    tools = node_state.get("tools", {})
+    n_tool = sum(len(load_events(out / s / "tool_events.jsonl")) for s in seq + par)
+    left_inflight = sum(v["count"] for v in tools.get("inflight", {}).values())
+    hygiene.append(
+        f"node agent counted every tool call: "
+        f"{'ok' if sum(tools.get('completed', {}).values()) == n_tool else 'FAIL'} "
+        f"({dict(tools.get('completed', {}))} vs {n_tool} tool events)"
+    )
+    hygiene.append(
+        f"node agent saw calls in flight, none left over: "
+        f"{'ok' if watch.peak_total >= 1 and left_inflight == 0 else 'FAIL'} "
+        f"(peak {watch.peak_total} {dict(watch.peak)} over {watch.polls} polls, "
+        f"{left_inflight} left)"
+    )
+    hygiene.append(f"node socket removed: {'ok' if not node_sock.exists() else 'FAIL'}")
 
     checks = validate(out, script, seq, par, hygiene)
     report = (

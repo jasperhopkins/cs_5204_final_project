@@ -59,6 +59,9 @@ class Prediction:
     # None when nothing could be predicted. (Approach E's next-step predictions are in
     # the collector's records, not here.)
     source: str | None = None
+    # Expected CPU cores the call uses while it runs (EWMA of observed on-CPU ratio), when
+    # the profile has one. The node agent sums it over in-flight calls.
+    est_cpu_ratio: float | None = None
 
 
 @dataclass(slots=True)

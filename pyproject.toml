@@ -50,4 +50,5 @@ select = ["E", "F", "I", "B", "UP"]
 regal-llm-proxy = "regal.proxy.__main__:main"
 regal-mcp-proxy = "regal.proxy.mcp_proxy:main"
 regal-collector = "regal.collector:main"
+regal-node-agent = "regal.node.agent:main"
 regal-mock-llm = "regal.harness.mock_llm:main"
