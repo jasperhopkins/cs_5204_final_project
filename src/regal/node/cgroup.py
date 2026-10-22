@@ -10,6 +10,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+from regal.node.host import parse_pressure
 from regal.node.procfs import TreeSnapshot
 
 CGROUP_ROOT = Path("/sys/fs/cgroup")
@@ -41,6 +42,26 @@ def _cpu_usage_s(cg: Path) -> float:
         if key == "usage_usec":
             return int(value) / 1e6
     return 0.0
+
+
+def read_pressure(cg: Path, resource: str) -> dict[str, dict[str, float]]:
+    """The cgroup's own PSI (``cpu.pressure``, ``io.pressure``, ``memory.pressure``):
+    stalls of its member tasks only, same format as /proc/pressure."""
+    try:
+        return parse_pressure((cg / f"{resource}.pressure").read_text())
+    except OSError:
+        return {}
+
+
+def read_throttle(cg: Path) -> tuple[int, float] | None:
+    """(periods throttled, seconds throttled) by the cgroup's ``cpu.max`` quota."""
+    try:
+        stat = dict(line.split() for line in (cg / "cpu.stat").read_text().splitlines())
+    except (OSError, ValueError):
+        return None
+    if "nr_throttled" not in stat:  # cpu controller not enabled for this cgroup
+        return None
+    return int(stat["nr_throttled"]), int(stat.get("throttled_usec", 0)) / 1e6
 
 
 def _io_bytes(cg: Path) -> tuple[int, int]:
