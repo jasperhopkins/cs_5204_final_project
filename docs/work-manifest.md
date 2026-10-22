@@ -88,15 +88,32 @@ Each step becomes a timestamped `StepEvent`. Tool steps are labeled CPU- or I/O-
 
 ## 5. How to run
 
+Run everything from the repo root. All relative paths resolve against the working directory, so starting a component from inside `traces/` writes its files to `traces/traces/...`.
+
 ```bash
 uv sync --all-extras                                  # Python 3.12 venv in .venv
 scripts/vllm.sh up                                    # ~3 min warm start
-uv run regal-llm-proxy --upstream http://127.0.0.1:8000 --events traces/llm_events.jsonl &
-uv run python -m regal.harness.run_mswea --task-dir tasks/toy_primes --session demo --repeat 4
-uv run python -m regal.analysis.batch --prefix demo
-uv run python -m regal.analysis.timeline --session demo-0 traces/llm_events.jsonl traces/demo-0/tool_events.jsonl
-scripts/vllm.sh down; pkill -f regal-llm-proxy        # free the GPU and port 9000
+RUN=traces/demo; mkdir -p $RUN
+
+# Collector (approach E) and LLM proxy, sharing the bus and the approach-C profile log
+uv run regal-collector --socket $RUN/regal.sock --out $RUN/merged.jsonl &
+uv run regal-llm-proxy --upstream http://127.0.0.1:8000 --events $RUN/llm_events.jsonl \
+    --profile $RUN/profile.jsonl --bus $RUN/regal.sock &
+
+# Optional: node agent (headroom and in-flight tool calls); add --node-agent $RUN/node.sock below
+# uv run regal-node-agent --port 9100 --socket $RUN/node.sock &
+
+uv run python -m regal.harness.run_mswea --task-dir tasks/toy_primes --session demo --repeat 4 \
+    --out $RUN --profile $RUN/profile.jsonl --bus $RUN/regal.sock
+
+uv run python -m regal.analysis.batch --prefix demo --traces $RUN --llm-events $RUN/llm_events.jsonl
+uv run python -m regal.analysis.predict_eval --prefix demo --traces $RUN --llm-events $RUN/llm_events.jsonl
+uv run python -m regal.analysis.timeline --session demo-0 $RUN/llm_events.jsonl $RUN/demo-0/tool_events.jsonl
+
+scripts/vllm.sh down; pkill -f 'regal-(llm-proxy|collector|node-agent)'   # free the GPU and ports
 ```
+
+`--profile` is what makes tool predictions work. The bash tool has no approach-A rule, so every tool prediction comes from approach C. Approach C needs two observations of a command (e.g. `cat`, `python -m unittest`) before it predicts that command's regime. Without `--profile`, each session's MCP proxy keeps its profiles in memory and discards them when the session ends. A typical 4–9 call session then ends before most commands get a prediction, and nearly every tool step shows `UNKNOWN`. With a shared log, the first session warms the profile for the rest. Reuse the same `profile.jsonl` across runs to start warm.
 
 ## 6. Traces produced (`traces/`, gitignored)
 

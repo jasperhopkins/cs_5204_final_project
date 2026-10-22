@@ -70,6 +70,7 @@ def run_one(args: argparse.Namespace, session: str, task: str, model_name: str) 
         proxy_args=[
             *(["--profile", str(args.profile)] if args.profile else []),
             *(["--bus", str(args.bus)] if args.bus else []),
+            *(["--node-agent", str(args.node_agent)] if args.node_agent else []),
         ],
     )
     agent_cfg = {k: v for k, v in base["agent"].items() if k != "mode"}
@@ -147,6 +148,9 @@ def main() -> None:
         help="approach-C observation log shared by the MCP proxies (and the LLM proxy)",
     )
     ap.add_argument("--bus", type=Path, help="collector socket the MCP proxies publish to")
+    ap.add_argument(
+        "--node-agent", type=Path, help="node agent socket the MCP proxies report calls to"
+    )
     args = ap.parse_args()
 
     task = args.task or (args.task_dir / "TASK.md").read_text()
