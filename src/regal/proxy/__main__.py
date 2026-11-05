@@ -21,6 +21,11 @@ def main() -> None:
     ap.add_argument("--node-id", default=socket.gethostname())
     ap.add_argument("--events", default="traces/events.jsonl", help="JSONL output path")
     ap.add_argument("--inject-stream-usage", action="store_true")
+    ap.add_argument(
+        "--forward-session",
+        action="store_true",
+        help="pass x-regal-session upstream (when the upstream is regal-router)",
+    )
     ap.add_argument("--profile", help="shared approach-C observation log (JSONL)")
     ap.add_argument("--bus", help="also publish events to this collector socket")
     args = ap.parse_args()
@@ -30,6 +35,7 @@ def main() -> None:
         llm_target="remote" if args.remote else "local",
         node_id=args.node_id,
         inject_stream_usage=args.inject_stream_usage,
+        forward_session=args.forward_session,
     )
     sink: EventSink = JsonlSink(args.events)
     if args.bus:

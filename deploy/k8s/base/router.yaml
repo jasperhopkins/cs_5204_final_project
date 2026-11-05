@@ -1,0 +1,65 @@
+# The inference router. One replica: the cache-aware policy's prefix tree lives in
+# the process, so replicas would each see only part of the traffic (as in SGLang's
+# router). Scaling out needs shared or session-partitioned routing state.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: router
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: router}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: router}
+    spec:
+      containers:
+        - name: router
+          image: regal
+          imagePullPolicy: IfNotPresent
+          command: ["regal-router"]
+          args:
+            - --host=0.0.0.0
+            - --port=8080
+            - --policy=cache_aware
+            # Every ready pod behind the headless Service is a worker.
+            - --discover=dns://inference.regal.svc.cluster.local:8000
+            - --log=/var/log/regal/router.jsonl
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 250m, memory: 256Mi}
+            limits: {memory: 1Gi}
+          volumeMounts:
+            - {name: logs, mountPath: /var/log/regal}
+      volumes:
+        - name: logs
+          emptyDir: {}
+---
+# In-cluster clients (harness pods, later the D2 scheduler).
+apiVersion: v1
+kind: Service
+metadata:
+  name: router
+spec:
+  selector: {app.kubernetes.io/name: router}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+# Agent harnesses that run on the nodes themselves (rootless Podman sandboxes, outside
+# Kubernetes) reach the router on any node at :30080.
+apiVersion: v1
+kind: Service
+metadata:
+  name: router-nodeport
+spec:
+  type: NodePort
+  selector: {app.kubernetes.io/name: router}
+  ports:
+    - {name: http, port: 8080, targetPort: http, nodePort: 30080}

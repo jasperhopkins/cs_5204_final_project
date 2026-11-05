@@ -105,6 +105,17 @@ def read_diskstats(proc: Path = PROC, sys: Path = SYS) -> dict[str, DiskStats]:
     return parse_diskstats((proc / "diskstats").read_text(), keep)
 
 
+def parse_net_dev(text: str) -> dict[str, tuple[int, int]]:
+    """``/proc/net/dev``: {interface: (rx_bytes, tx_bytes)}."""
+    out = {}
+    for line in text.splitlines()[2:]:
+        name, _, rest = line.partition(":")
+        f = rest.split()
+        if len(f) >= 9:
+            out[name.strip()] = (int(f[0]), int(f[8]))
+    return out
+
+
 @dataclass(slots=True)
 class NetStats:
     rx_bytes: int
@@ -115,11 +126,7 @@ class NetStats:
 def read_net(proc: Path = PROC, sys: Path = SYS) -> dict[str, NetStats]:
     """Physical interfaces (those backed by a device). Falls back to every interface but
     ``lo`` when there are none, e.g. inside a pod without the host network."""
-    raw: dict[str, tuple[int, int]] = {}
-    for line in (proc / "net" / "dev").read_text().splitlines()[2:]:
-        name, _, rest = line.partition(":")
-        f = rest.split()
-        raw[name.strip()] = (int(f[0]), int(f[8]))
+    raw = parse_net_dev((proc / "net" / "dev").read_text())
     net = sys / "class" / "net"
     names = [n for n in raw if (net / n / "device").exists()]
     if not names:

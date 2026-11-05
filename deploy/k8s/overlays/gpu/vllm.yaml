@@ -1,0 +1,71 @@
+# Same server and flags as scripts/vllm.sh, as a DaemonSet over the GPU node class:
+# one replica per GPU node, scheduled by node label rather than by a replica count.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: inference
+  namespace: regal
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: inference}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: inference}
+    spec:
+      nodeSelector:
+        regal.io/node-class: gpu
+      runtimeClassName: nvidia
+      containers:
+        - name: vllm
+          # vllm 0.30.0 / torch 2.13 / CUDA 13.0, pinned by digest (as in scripts/vllm.sh).
+          image: docker.io/vllm/vllm-openai@sha256:8a69ffad015f138d7170c4ddc429e230a3bc1c1719f67e14324749df200a4b90
+          args:
+            - Qwen/Qwen2.5-Coder-7B-Instruct-AWQ
+            - --host=0.0.0.0
+            - --port=8000
+            - --max-model-len=16384
+            - --gpu-memory-utilization=0.85
+            - --enable-prefix-caching
+            - --enable-prompt-tokens-details
+            - --enable-auto-tool-choice
+            - --tool-call-parser=hermes
+          ports:
+            - {name: http, containerPort: 8000}
+          # First start downloads the model; allow 15 minutes before liveness applies.
+          startupProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            failureThreshold: 90
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            limits:
+              nvidia.com/gpu: 1
+          env:
+            - name: HF_HOME
+              value: /hf-cache
+          volumeMounts:
+            - {name: hf-cache, mountPath: /hf-cache}
+            - {name: shm, mountPath: /dev/shm}
+      volumes:
+        # Model weights stay on the node across restarts.
+        - name: hf-cache
+          hostPath: {path: /var/lib/regal/hf-cache, type: DirectoryOrCreate}
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 8Gi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: inference
+  namespace: regal
+spec:
+  clusterIP: None
+  selector: {app.kubernetes.io/name: inference}
+  ports:
+    - {name: http, port: 8000, targetPort: http}

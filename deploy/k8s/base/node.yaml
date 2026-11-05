@@ -1,0 +1,82 @@
+# Per-node REGAL services, one pod per node:
+#   node-agent  headroom (CPU, memory, PSI, disks, network) and in-flight tool calls,
+#               on hostPort 9100 (/metrics, /v1/node)
+#   collector   event bus for the node's proxies; runs approach E per session
+# Both listen on Unix sockets in /run/regal on the host, where the node's MCP and LLM
+# proxies connect (--node-agent /run/regal/node.sock, --bus /run/regal/regal.sock).
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: regal-node
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: regal-node}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: regal-node}
+    spec:
+      # The node's own network interfaces; /proc/net/dev is per network namespace.
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      securityContext:
+        # Match the uid of the harness that runs the proxies on the node, so both sides
+        # can use the sockets (they are created mode 0660).
+        runAsUser: 1000
+        runAsGroup: 1000
+      initContainers:
+        - name: dirs
+          image: regal
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "chown 1000:1000 /run/regal /var/lib/regal"]
+          securityContext: {runAsUser: 0, runAsGroup: 0}
+          volumeMounts:
+            - {name: run, mountPath: /run/regal}
+            - {name: data, mountPath: /var/lib/regal}
+      containers:
+        - name: node-agent
+          image: regal
+          imagePullPolicy: IfNotPresent
+          command: ["regal-node-agent"]
+          args:
+            - --host=0.0.0.0
+            - --port=9100
+            - --socket=/run/regal/node.sock
+            - --node-id=$(NODE_NAME)
+            - --proc=/host/proc
+            - --sys=/host/sys
+          env:
+            - name: NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+          ports:
+            - {name: metrics, containerPort: 9100, hostPort: 9100}
+          readinessProbe:
+            httpGet: {path: /healthz, port: metrics}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: run, mountPath: /run/regal}
+            - {name: proc, mountPath: /host/proc, readOnly: true}
+            - {name: sys, mountPath: /host/sys, readOnly: true}
+        - name: collector
+          image: regal
+          imagePullPolicy: IfNotPresent
+          command: ["regal-collector"]
+          args:
+            - --socket=/run/regal/regal.sock
+            - --out=/var/lib/regal/merged.jsonl
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: run, mountPath: /run/regal}
+            - {name: data, mountPath: /var/lib/regal}
+      volumes:
+        - name: run
+          hostPath: {path: /run/regal, type: DirectoryOrCreate}
+        - name: data
+          hostPath: {path: /var/lib/regal, type: DirectoryOrCreate}
+        - name: proc
+          hostPath: {path: /proc}
+        - name: sys
+          hostPath: {path: /sys}

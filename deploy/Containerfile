@@ -1,0 +1,22 @@
+# REGAL control-plane image: router, node agent, collector, proxies, and the mock LLM.
+# vLLM runs from its own image; this one never touches the GPU.
+#
+#   podman build -f deploy/Containerfile -t localhost/regal:dev .
+FROM ghcr.io/astral-sh/uv:0.12.22 AS uv
+FROM docker.io/library/python:3.12-slim
+
+COPY --from=uv /uv /usr/local/bin/uv
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never \
+    UV_PROJECT_ENVIRONMENT=/opt/regal/.venv PATH=/opt/regal/.venv/bin:$PATH
+WORKDIR /opt/regal
+
+# Dependencies first, so source edits don't re-resolve them.
+COPY pyproject.toml uv.lock README.md ./
+RUN uv sync --frozen --no-dev --extra gpu --no-install-project
+COPY src ./src
+RUN uv sync --frozen --no-dev --extra gpu
+COPY scripts/mock ./scripts/mock
+
+# Unprivileged by default; the node DaemonSet picks the uid that matches the harness.
+USER 1000:1000
+CMD ["regal-router", "--help"]

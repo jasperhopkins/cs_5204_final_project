@@ -1,0 +1,14 @@
+# Local three-node cluster for the mock overlay (no GPU), on rootless Podman:
+#   KIND_EXPERIMENTAL_PROVIDER=podman kind create cluster --config deploy/kind/cluster.yaml
+# Node classes mirror the target cluster: one CPU-heavy and one "GPU" worker (mock).
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: regal
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - {containerPort: 30080, hostPort: 30080, listenAddress: 127.0.0.1}  # router
+  - role: worker
+    labels: {regal.io/node-class: cpu}
+  - role: worker
+    labels: {regal.io/node-class: gpu}

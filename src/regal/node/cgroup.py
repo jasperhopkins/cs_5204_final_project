@@ -10,8 +10,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from regal.node.host import parse_pressure
-from regal.node.procfs import TreeSnapshot
+from regal.node.host import parse_net_dev, parse_pressure
+from regal.node.procfs import GONE, PROC, TreeSnapshot
 
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 
@@ -80,6 +80,23 @@ def _io_bytes(cg: Path) -> tuple[int, int]:
     return rbytes, wbytes
 
 
+def _io_stall_us(cg: Path) -> int | None:
+    some = read_pressure(cg, "io").get("some")
+    return int(some["total"]) if some and "total" in some else None
+
+
+def netns_bytes(pids: list[int]) -> int | None:
+    """rx+tx bytes on every interface but lo, in the network namespace of the first
+    member that can be read. Container members share one namespace."""
+    for pid in pids:
+        try:
+            text = (PROC / str(pid) / "net" / "dev").read_text()
+        except GONE:
+            continue
+        return sum(rx + tx for name, (rx, tx) in parse_net_dev(text).items() if name != "lo")
+    return None
+
+
 def cgroup_pids(cg: Path) -> list[int]:
     pids: list[int] = []
     for procs in [cg / "cgroup.procs", *cg.rglob("*/cgroup.procs")]:
@@ -92,9 +109,9 @@ def cgroup_pids(cg: Path) -> list[int]:
 
 def snapshot_cgroup(path: str | Path) -> TreeSnapshot:
     """CPU and disk come from the cgroup's own counters, which keep counting work by
-    processes that have exited. Thread states and rchar/wchar come from the live
-    member processes, so the latter can drop when a process exits (features clamp
-    negative deltas to zero).
+    processes that have exited. Thread states, rchar/wchar, and ``task_disk_bytes`` come
+    from the live member processes, so they drop when a process exits (features add up
+    only the increases between samples).
     """
     cg = resolve(path)
     snap = TreeSnapshot()
@@ -102,9 +119,13 @@ def snapshot_cgroup(path: str | Path) -> TreeSnapshot:
         snap.cpu_s = _cpu_usage_s(cg)
     except OSError:
         return snap  # cgroup is gone (container stopped)
-    for pid in cgroup_pids(cg):
+    pids = cgroup_pids(cg)
+    for pid in pids:
         snap.add_process(pid, with_cpu=False)
-    rbytes, wbytes = _io_bytes(cg)
-    # cgroup io.stat is authoritative for disk; per-process read_bytes would double count.
-    snap.read_bytes, snap.write_bytes = rbytes, wbytes
+    # io.stat counts device traffic, including members that have exited; summing it with
+    # the members' own counters would double count, so those are kept apart.
+    snap.task_disk_bytes = snap.read_bytes + snap.write_bytes
+    snap.read_bytes, snap.write_bytes = _io_bytes(cg)
+    snap.io_stall_us = _io_stall_us(cg)
+    snap.net_bytes = netns_bytes(pids)
     return snap

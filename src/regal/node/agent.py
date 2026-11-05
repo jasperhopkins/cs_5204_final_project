@@ -12,8 +12,10 @@ window (``--window``, default 10 s) of samples taken every ``--interval`` second
   queue depth, and busy fraction.
 * Network: per physical interface rx/tx throughput and link speed.
 * Tools: calls in flight on this node by predicted regime, the CPU cores they are
-  expected to use, and their expected remaining time; completed calls by observed
-  regime with their work and harness CPU seconds.
+  expected to use, and their expected remaining time; in flight by predicted bandwidth
+  class, with the disk and network throughput they are expected to use; completed calls
+  by observed regime and bandwidth class, with their work and harness CPU seconds and
+  the disk and network bytes they moved.
 * Sandboxes: each session's container PSI and CPU-quota throttling.
 
 The kernel's own PSI averages (``avg10``, ``avg60``) are exported as is, as fractions.
@@ -22,8 +24,10 @@ MCP proxies report calls over a Unix socket (``regal-mcp-proxy --node-agent SOCK
 one JSON line per message::
 
     {"op": "tool_start", "session_id", "step_idx", "profile_key", "regime",
-     "est_cpu_ratio", "est_duration_ms", "cgroups": [...]}
-    {"op": "tool_end", "session_id", "step_idx", "regime", "cpu_s", "harness_cpu_s"}
+     "est_cpu_ratio", "est_duration_ms", "io_class", "est_disk_bps", "est_net_bps",
+     "cgroups": [...]}
+    {"op": "tool_end", "session_id", "step_idx", "regime", "cpu_s", "harness_cpu_s",
+     "io_class", "disk_bytes", "net_bytes"}
 
 A call counts as in flight from its start until its end message or until its proxy's
 connection closes, so a crashed proxy can't leave phantom load behind. Calls that have
@@ -52,7 +56,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Route
 
-from regal.events import Regime
+from regal.events import IoClass, Regime
 from regal.node import cgroup
 from regal.node.host import (
     PROC,
@@ -71,6 +75,8 @@ RESOURCES = ("cpu", "io", "memory")
 # Expected cores of a call whose profile has no CPU ratio yet. UNKNOWN is budgeted
 # like CPU_TOOL: underestimating a CPU-bound call is the costlier mistake.
 DEFAULT_CORES = {Regime.CPU_TOOL: 1.0, Regime.IO_TOOL: 0.1, Regime.UNKNOWN: 1.0}
+# Bandwidth classes of in-flight calls; "unknown" is a call with no class predicted yet.
+IO_CLASSES = (*(str(c) for c in IoClass), "unknown")
 
 
 @dataclass(slots=True)
@@ -153,6 +159,9 @@ class InflightCall:
     est_cores: float
     est_duration_s: float | None
     started_s: float
+    io_class: str = "unknown"
+    est_disk_bps: float = 0.0
+    est_net_bps: float = 0.0
 
 
 @dataclass(slots=True)
@@ -168,8 +177,11 @@ class ToolRegistry:
     calls: dict[tuple[int, str, int], InflightCall] = field(default_factory=dict)
     sandboxes: dict[str, Sandbox] = field(default_factory=dict)
     completed: Counter[str] = field(default_factory=Counter)
+    completed_io: Counter[str] = field(default_factory=Counter)
     work_cpu_s: float = 0.0
     harness_cpu_s: float = 0.0
+    disk_bytes: int = 0
+    net_bytes: int = 0
     sys: Path = SYS
 
     def handle(self, conn: int, msg: dict[str, Any]) -> None:
@@ -186,6 +198,9 @@ class ToolRegistry:
                 est_cores=ratio if ratio is not None else DEFAULT_CORES.get(regime, 1.0),
                 est_duration_s=None if dur is None else dur / 1000,
                 started_s=time.monotonic(),
+                io_class=msg.get("io_class") or "unknown",
+                est_disk_bps=msg.get("est_disk_bps") or 0.0,
+                est_net_bps=msg.get("est_net_bps") or 0.0,
             )
             if msg.get("cgroups"):
                 self.sandboxes[key[1]] = Sandbox(conn, [self._host_path(c) for c in msg["cgroups"]])
@@ -195,6 +210,9 @@ class ToolRegistry:
             self.completed[str(msg.get("regime") or Regime.UNKNOWN)] += 1
             self.work_cpu_s += msg.get("cpu_s") or 0.0
             self.harness_cpu_s += msg.get("harness_cpu_s") or 0.0
+            self.completed_io[msg.get("io_class") or "unknown"] += 1
+            self.disk_bytes += msg.get("disk_bytes") or 0
+            self.net_bytes += msg.get("net_bytes") or 0
 
     def drop(self, conn: int) -> None:
         """A proxy disconnected: its calls are over and its sandbox is gone."""
@@ -222,6 +240,20 @@ class ToolRegistry:
             o["expected_cores"] += c.est_cores
             if c.est_duration_s is not None:
                 o["expected_remaining_s"] += max(0.0, c.est_duration_s - (now - c.started_s))
+        return out
+
+    def inflight_io(self) -> dict[str, dict[str, float]]:
+        """In-flight calls by predicted bandwidth class, with their expected throughput:
+        the bandwidth demand a placement decision adds to, next to the measured rates."""
+        out = {c: {"count": 0, "expected_disk_bps": 0.0, "expected_net_bps": 0.0}
+               for c in IO_CLASSES}  # fmt: skip
+        for c in self.calls.values():
+            o = out.setdefault(
+                c.io_class, {"count": 0, "expected_disk_bps": 0.0, "expected_net_bps": 0.0}
+            )
+            o["count"] += 1
+            o["expected_disk_bps"] += c.est_disk_bps
+            o["expected_net_bps"] += c.est_net_bps
         return out
 
     def sandbox_state(self) -> dict[str, dict[str, Any]]:
@@ -281,9 +313,13 @@ class NodeAgent:
             "net": rates["net"],
             "tools": {
                 "inflight": self.tools.inflight(),
+                "inflight_io": self.tools.inflight_io(),
                 "completed": dict(self.tools.completed),
+                "completed_io": dict(self.tools.completed_io),
                 "work_cpu_s": self.tools.work_cpu_s,
                 "harness_cpu_s": self.tools.harness_cpu_s,
+                "disk_bytes": self.tools.disk_bytes,
+                "net_bytes": self.tools.net_bytes,
             },
             "sandboxes": self.tools.sandbox_state(),
         }
@@ -440,6 +476,43 @@ def render_prometheus(state: dict[str, Any]) -> str:
         "gauge",
         "Sum of expected remaining time of in-flight calls with a duration estimate.",
         [({"regime": r}, v["expected_remaining_s"]) for r, v in inflight.items()],
+    )
+    inflight_io = tools["inflight_io"]
+    metric(
+        "regal_tool_inflight_by_io_class",
+        "gauge",
+        "Tool calls in flight, by predicted bandwidth class.",
+        [({"io_class": c}, v["count"]) for c, v in inflight_io.items()],
+    )
+    metric(
+        "regal_tool_inflight_expected_disk_bytes_per_second",
+        "gauge",
+        "Disk throughput the in-flight calls are expected to use.",
+        [({"io_class": c}, v["expected_disk_bps"]) for c, v in inflight_io.items()],
+    )
+    metric(
+        "regal_tool_inflight_expected_net_bytes_per_second",
+        "gauge",
+        "Network throughput the in-flight calls are expected to use.",
+        [({"io_class": c}, v["expected_net_bps"]) for c, v in inflight_io.items()],
+    )
+    metric(
+        "regal_tool_calls_by_io_class_total",
+        "counter",
+        "Finished tool calls, by observed bandwidth class.",
+        [({"io_class": c}, n) for c, n in tools["completed_io"].items()],
+    )
+    metric(
+        "regal_tool_disk_bytes_total",
+        "counter",
+        "Disk bytes moved by finished calls (sandbox cgroup, dirty page cache included).",
+        [({}, tools["disk_bytes"])],
+    )
+    metric(
+        "regal_tool_net_bytes_total",
+        "counter",
+        "Network bytes moved by finished calls (sandbox network namespace).",
+        [({}, tools["net_bytes"])],
     )
     metric(
         "regal_tool_calls_total",

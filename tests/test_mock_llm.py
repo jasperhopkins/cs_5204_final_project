@@ -64,3 +64,41 @@ def test_prefix_cache_requires_a_matching_prefix():
     assert cache.lookup_and_insert(a) == (total, total)
     # Same second message after a different first message: no hit.
     assert cache.lookup_and_insert([{"role": "user", "content": "b"}] + a)[1] == 0
+
+
+def test_bounded_cache_evicts_least_recently_used():
+    cache = PrefixCache(capacity_tokens=30)
+    a = [{"role": "user", "content": "a" * 40}]  # 14 tokens with overhead
+    b = [{"role": "user", "content": "b" * 40}]
+    c = [{"role": "user", "content": "c" * 40}]
+    cache.lookup_and_insert(a)
+    cache.lookup_and_insert(b)
+    cache.lookup_and_insert(a)  # a is now the most recent
+    cache.lookup_and_insert(c)  # over capacity: b goes
+    assert cache.tokens <= 30
+    assert cache.lookup_and_insert(a)[1] == 14
+    assert cache.lookup_and_insert(b)[1] == 0
+    assert 0 < cache.usage() <= 1
+
+
+async def test_decode_slots_queue_requests_and_metrics_report_them():
+    import asyncio
+
+    slow = LatencyModel(ttft_ms=50, prefill_ms_per_1k=0, tpot_ms=0)
+    app = create_app(SCRIPT, slow, cache_tokens=10_000, max_num_seqs=1)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://m") as c:
+        body = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+        reqs = [asyncio.create_task(c.post("/v1/chat/completions", json=body)) for _ in range(3)]
+        await asyncio.sleep(0.02)
+        metrics = (await c.get("/metrics")).text
+        assert 'vllm:num_requests_running{model_name="mock/test"} 1' in metrics
+        assert 'vllm:num_requests_waiting{model_name="mock/test"} 2' in metrics
+        t0 = asyncio.get_running_loop().time()
+        await asyncio.gather(*reqs)
+        assert asyncio.get_running_loop().time() - t0 >= 0.09  # served one at a time
+        from regal.node.vllm_metrics import parse_prometheus, snapshot_from
+
+        snap = snapshot_from(parse_prometheus((await c.get("/metrics")).text))
+        assert (snap.running, snap.waiting) == (0, 0)
+        assert snap.prefix_hits > 0 and snap.prefix_queries > snap.prefix_hits
+        assert 0 < snap.kv_cache_usage < 1

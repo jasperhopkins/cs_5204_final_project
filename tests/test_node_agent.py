@@ -104,6 +104,23 @@ def test_registry_inflight_and_disconnect():
     assert reg.inflight()["CPU_TOOL"]["count"] == 1
 
 
+def test_registry_bandwidth_demand():
+    reg = ToolRegistry()
+    reg.handle(1, {"op": "tool_start", "session_id": "a", "step_idx": 0, "regime": "CPU_TOOL",
+                   "io_class": "net", "est_disk_bps": 5e7, "est_net_bps": 2e7})  # fmt: skip
+    reg.handle(1, {"op": "tool_start", "session_id": "b", "step_idx": 0, "regime": "IO_TOOL",
+                   "io_class": "light", "est_disk_bps": 0, "est_net_bps": 0})  # fmt: skip
+    reg.handle(1, {"op": "tool_start", "session_id": "c", "step_idx": 0})  # no profile yet
+    io = reg.inflight_io()
+    assert io["net"] == {"count": 1, "expected_disk_bps": 5e7, "expected_net_bps": 2e7}
+    assert io["light"]["count"] == 1 and io["unknown"]["count"] == 1 and io["disk"]["count"] == 0
+    reg.handle(1, {"op": "tool_end", "session_id": "a", "step_idx": 0, "regime": "CPU_TOOL",
+                   "io_class": "net", "disk_bytes": 300, "net_bytes": 700})  # fmt: skip
+    assert reg.completed_io == {"net": 1}
+    assert (reg.disk_bytes, reg.net_bytes) == (300, 700)
+    assert reg.inflight_io()["net"]["count"] == 0
+
+
 def test_sandbox_pressure_and_throttle(tmp_path):
     cg = tmp_path / "sys" / "fs" / "cgroup" / "pod"
     cg.mkdir(parents=True)
