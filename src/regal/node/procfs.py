@@ -140,6 +140,13 @@ class TreeSnapshot:
     write_bytes: int = 0
     vol_cs: int = 0
     invol_cs: int = 0
+    # Cgroup targets only (None for process trees, which share the host's namespaces):
+    # Disk bytes of the live members by /proc/<pid>/io, which counts writes when pages
+    # are dirtied. io.stat (read_bytes/write_bytes for cgroups) counts them on writeback,
+    # seconds later; this counter drops when a member exits.
+    task_disk_bytes: int | None = None
+    net_bytes: int | None = None  # rx+tx of the sandbox's network namespace, minus lo
+    io_stall_us: int | None = None  # io.pressure "some" total
 
     def add_process(self, pid: int, *, with_cpu: bool = True) -> bool:
         st = read_stat(pid)
@@ -169,7 +176,14 @@ class TreeSnapshot:
         self.write_bytes += other.write_bytes
         self.vol_cs += other.vol_cs
         self.invol_cs += other.invol_cs
+        self.task_disk_bytes = _add(self.task_disk_bytes, other.task_disk_bytes)
+        self.net_bytes = _add(self.net_bytes, other.net_bytes)
+        self.io_stall_us = _add(self.io_stall_us, other.io_stall_us)
         return self
+
+
+def _add(a: int | None, b: int | None) -> int | None:
+    return b if a is None else a if b is None else a + b
 
 
 def snapshot_tree(root: int) -> TreeSnapshot:

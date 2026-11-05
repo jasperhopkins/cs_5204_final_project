@@ -1,0 +1,18 @@
+# REGAL control plane, independent of what serves inference. An overlay adds the
+# workers behind the headless Service `inference` that the router discovers:
+#   overlays/mock  CPU-only mock vLLM workers (kind, CI, laptops without a GPU)
+#   overlays/gpu   vLLM on nodes labeled regal.io/node-class=gpu
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: regal
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: regal
+resources:
+  - namespace.yaml
+  - router.yaml
+  - node.yaml
+images:
+  - name: regal
+    newName: localhost/regal
+    newTag: dev

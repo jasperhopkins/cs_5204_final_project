@@ -38,7 +38,7 @@ import httpx
 
 from regal.analysis.timeline import regime_totals
 from regal.classify.profile import MIN_N, command_key
-from regal.events import Phase, Regime, StepEvent
+from regal.events import IoClass, Phase, Regime, StepEvent
 
 ROOT = Path(__file__).resolve().parent.parent
 ORDER = [Phase.RECV, Phase.FORWARD, Phase.FIRST_BYTE, Phase.LAST_BYTE, Phase.RETURN]
@@ -147,6 +147,7 @@ def validate(out: Path, script: dict, seq: list[str], par: list[str], lines: lis
     c = Checks()
     replies = script["replies"]
     expect = [Regime(r["expect"]) for r in replies]
+    expect_io = [IoClass(r["expect_io"]) for r in replies]
     keys = [f"bash:{command_key(r['command'])}" for r in replies]
     sessions = seq + par
     llm_all = load_events(out / "llm_events.jsonl")
@@ -228,6 +229,21 @@ def validate(out: Path, script: dict, seq: list[str], par: list[str], lines: lis
         f"{correct}/{total}" + (f"; {mismatches[:4]}" if mismatches else ""),
     )
 
+    # 5b. Bandwidth class (approach B) vs ground truth: bulk transfers vs trivial I/O
+    io_miss = [
+        f"{s}#{e.step_idx} {e.profile_key} want {want} got "
+        f"{e.observed.io_class if e.observed else None} disk={e.observed.disk_bytes}"
+        for s in sessions
+        for e, want in zip(tools[s], expect_io, strict=False)
+        if (e.observed.io_class if e.observed else None) != want
+    ]
+    n_io = sum(len(tools[s]) for s in sessions)
+    c.add(
+        not io_miss,
+        "bandwidth class (light/disk/net) matches ground truth",
+        f"{n_io - len(io_miss)}/{n_io}" + (f"; {io_miss[:4]}" if io_miss else ""),
+    )
+
     # 6. Approach A on LLM steps + LLM accounting
     llm_ok = all(
         e.predicted.regime == Regime.GPU_INFER
@@ -258,6 +274,18 @@ def validate(out: Path, script: dict, seq: list[str], par: list[str], lines: lis
         len(covered) == len(preds) and acc >= 0.95,
         f"approach C predicts every tool step once warmed (sessions {MIN_N}+)",
         f"coverage {len(covered)}/{len(preds)}, accuracy {acc:.2f}",
+    )
+    io_preds = [
+        (e.predicted.io_class, want)
+        for s in warmed
+        for e, want in zip(tools[s], expect_io, strict=False)
+    ]
+    io_cov = [(p, w) for p, w in io_preds if p is not None]
+    io_acc = sum(p == w for p, w in io_cov) / max(1, len(io_cov))
+    c.add(
+        len(io_cov) == len(io_preds) and io_acc >= 0.95,
+        f"approach C predicts the bandwidth class once warmed (sessions {MIN_N}+)",
+        f"coverage {len(io_cov)}/{len(io_preds)}, accuracy {io_acc:.2f}",
     )
     first = [e.predicted for e in tools[seq[0]]]
     c.add(

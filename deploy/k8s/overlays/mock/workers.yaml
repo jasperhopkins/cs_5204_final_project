@@ -1,0 +1,52 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inference
+  namespace: regal
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app.kubernetes.io/name: inference}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: inference}
+    spec:
+      # One worker per node where possible, like one vLLM per GPU node.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app.kubernetes.io/name: inference}
+      containers:
+        - name: mock-llm
+          image: regal
+          imagePullPolicy: IfNotPresent
+          command: ["regal-mock-llm"]
+          args:
+            - --host=0.0.0.0
+            - --port=8000
+            - --script=/opt/regal/scripts/mock/toy_primes.json
+            # About the KV cache and batch of Qwen2.5-Coder-7B-AWQ on a 12 GB GPU.
+            - --cache-tokens=33000
+            - --max-num-seqs=4
+          ports:
+            - {name: http, containerPort: 8000}
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 512Mi}
+---
+# Headless: DNS returns one A record per ready pod, which the router polls.
+apiVersion: v1
+kind: Service
+metadata:
+  name: inference
+  namespace: regal
+spec:
+  clusterIP: None
+  selector: {app.kubernetes.io/name: inference}
+  ports:
+    - {name: http, port: 8000, targetPort: http}

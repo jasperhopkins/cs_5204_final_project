@@ -29,11 +29,13 @@ from regal.sinks import EventSink
 COMPLETION_PATHS = frozenset({"v1/chat/completions", "v1/completions"})
 
 # Hop-by-hop headers, plus ones httpx/starlette recompute.
-_DROP_REQUEST_HEADERS = frozenset(
+_HOP_HEADERS = frozenset(
     {"host", "content-length", "connection", "keep-alive", "transfer-encoding", "upgrade"}
-    | set(SESSION_HEADERS)
 )
-_DROP_RESPONSE_HEADERS = frozenset(
+# The session id stays here unless the upstream is REGAL's router (--forward-session).
+_DROP_REQUEST_HEADERS = _HOP_HEADERS | set(SESSION_HEADERS)
+WORKER_HEADER = "x-regal-worker"  # set by regal-router: the worker that served the call
+DROP_RESPONSE_HEADERS = frozenset(
     {"content-length", "connection", "keep-alive", "transfer-encoding", "content-encoding"}
 )
 
@@ -47,6 +49,9 @@ class ProxyConfig:
     # recorded. Off by default: it adds a final chunk with empty `choices`, which
     # naive clients may not expect.
     inject_stream_usage: bool = False
+    # Pass the session header on to the upstream. On for REGAL's router, which uses it
+    # for session affinity and its decision log; off for others (no ids leak to APIs).
+    forward_session: bool = False
 
 
 def create_app(
@@ -76,7 +81,8 @@ def create_app(
     async def handle(request: Request) -> Response:
         path = request.path_params["path"]
         body = await request.body()
-        headers = {k: v for k, v in request.headers.items() if k not in _DROP_REQUEST_HEADERS}
+        drop = _HOP_HEADERS if config.forward_session else _DROP_REQUEST_HEADERS
+        headers = {k: v for k, v in request.headers.items() if k not in drop}
 
         if request.method != "POST" or path not in COMPLETION_PATHS:
             return await _passthrough(client, request, path, headers, body)
@@ -95,7 +101,7 @@ def create_app(
         )
         event.mark(Phase.RECV)
 
-        payload = _parse_json(body)
+        payload = parse_json(body)
         if isinstance(payload, dict):
             event.llm.model = payload.get("model")
             event.llm.stream = bool(payload.get("stream"))
@@ -123,9 +129,8 @@ def create_app(
                 background=BackgroundTask(finish, event),
             )
         event.llm.status_code = upstream.status_code
-        resp_headers = {
-            k: v for k, v in upstream.headers.items() if k not in _DROP_RESPONSE_HEADERS
-        }
+        event.llm.worker = upstream.headers.get(WORKER_HEADER)
+        resp_headers = {k: v for k, v in upstream.headers.items() if k not in DROP_RESPONSE_HEADERS}
 
         if event.llm.stream and upstream.status_code == 200:
             return StreamingResponse(
@@ -146,7 +151,7 @@ def create_app(
             await upstream.aclose()
         event.mark(Phase.LAST_BYTE)
         content = b"".join(chunks)
-        _record_completion(event.llm, _parse_json(content))
+        record_completion(event.llm, parse_json(content))
         return Response(
             content,
             status_code=upstream.status_code,
@@ -173,7 +178,7 @@ async def _passthrough(
         )
     except httpx.HTTPError as exc:
         return JSONResponse({"error": {"message": f"regal proxy: {exc!r}"}}, status_code=502)
-    resp_headers = {k: v for k, v in upstream.headers.items() if k not in _DROP_RESPONSE_HEADERS}
+    resp_headers = {k: v for k, v in upstream.headers.items() if k not in DROP_RESPONSE_HEADERS}
     return Response(upstream.content, status_code=upstream.status_code, headers=resp_headers)
 
 
@@ -189,9 +194,9 @@ async def _relay_sse(upstream: httpx.Response, event: StepEvent, finish) -> Asyn
             buf += chunk
             *lines, buf = buf.split(b"\n")
             for line in lines:
-                _record_sse_line(event.llm, line)
+                record_sse_line(event.llm, line)
             yield chunk
-        _record_sse_line(event.llm, buf)
+        record_sse_line(event.llm, buf)
         event.mark(Phase.LAST_BYTE)
     finally:
         await upstream.aclose()
@@ -199,17 +204,17 @@ async def _relay_sse(upstream: httpx.Response, event: StepEvent, finish) -> Asyn
         finish(event)
 
 
-def _record_sse_line(info: LlmInfo, line: bytes) -> None:
+def record_sse_line(info: LlmInfo, line: bytes) -> None:
     line = line.strip()
     if not line.startswith(b"data:"):
         return
     data = line[5:].strip()
     if not data or data == b"[DONE]":
         return
-    _record_completion(info, _parse_json(data))
+    record_completion(info, parse_json(data))
 
 
-def _record_completion(info: LlmInfo, payload: Any) -> None:
+def record_completion(info: LlmInfo, payload: Any) -> None:
     """Pull token counts, finish_reason, and requested tool names from a response or chunk."""
     if not isinstance(payload, dict):
         return
@@ -232,7 +237,7 @@ def _record_completion(info: LlmInfo, payload: Any) -> None:
                 info.requested_tools.append(name)
 
 
-def _parse_json(raw: bytes) -> Any:
+def parse_json(raw: bytes) -> Any:
     try:
         return json.loads(raw)
     except (ValueError, UnicodeDecodeError):

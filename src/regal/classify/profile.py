@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from regal.events import Prediction, Regime
+from regal.events import IoClass, Prediction, Regime
 
 ALPHA = 0.3  # EWMA weight of the newest observation
 MIN_N = 2  # observations of a key before its regime is trusted
@@ -38,6 +38,14 @@ _SEPARATORS = {"&&", "||", ";", "|", "&", "\n"}
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1")
 _ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _PYTHON = re.compile(r"^python(\d+(\.\d+)?)?$")
+# Programs whose subcommand decides the cost: `pip install` moves bulk data, `pip list`
+# doesn't. Their key keeps the subcommand.
+_SUBCOMMANDS = {
+    "pip", "pip3", "uv", "poetry", "conda", "mamba", "npm", "pnpm", "yarn", "cargo", "go",
+    "git", "apt", "apt-get", "dnf", "yum", "brew", "docker", "podman", "kubectl", "huggingface-cli",
+}  # fmt: skip
+# Their global options that take a value (`git -C dir status`, `kubectl -n ns get`).
+_VALUE_OPTS = {"-C", "-c", "-n", "-f", "--namespace", "--context", "--git-dir", "--work-tree"}
 
 
 def _strip_heredocs(command: str) -> str:
@@ -83,7 +91,7 @@ def _program(words: list[str]) -> str | None:
         prog = "python"
         for j, arg in enumerate(rest):
             if arg == "-m" and j + 1 < len(rest):
-                return f"python -m {rest[j + 1]}"
+                return f"python -m {_with_subcommand(rest[j + 1], rest[j + 2 :])}"
             if arg == "-c":
                 return "python -c"
             if not arg.startswith("-"):
@@ -93,6 +101,18 @@ def _program(words: list[str]) -> str | None:
         for j, arg in enumerate(rest[:-1]):
             if arg.startswith("-") and not arg.startswith("--") and "c" in arg:
                 return command_key(rest[j + 1])
+    return _with_subcommand(prog, rest)
+
+
+def _with_subcommand(prog: str, rest: list[str]) -> str:
+    if prog not in _SUBCOMMANDS:
+        return prog
+    words = iter(rest)
+    for w in words:
+        if w in _VALUE_OPTS:
+            next(words, None)
+        elif not w.startswith("-"):
+            return f"{prog} {w}"
     return prog
 
 
@@ -144,26 +164,62 @@ def context_key(key: str, previous: str | None) -> str:
 
 
 @dataclass(slots=True)
+class IoSample:
+    """One step's bandwidth observation, as recorded in the profile log."""
+
+    io_class: IoClass
+    disk_bps: float | None = None
+    net_bps: float | None = None
+
+
+@dataclass(slots=True)
 class Stats:
     n: int = 0
     duration_ms: float = 0.0  # EWMA
     cpu_ratio: float | None = None  # EWMA
     votes: dict[str, float] = field(default_factory=dict)  # decayed regime votes
+    n_io: int = 0  # observations that carried a bandwidth class
+    io_votes: dict[str, float] = field(default_factory=dict)  # decayed bandwidth-class votes
+    disk_bps: float | None = None  # EWMA
+    net_bps: float | None = None  # EWMA
 
-    def update(self, regime: Regime, duration_ms: float, cpu_ratio: float | None) -> None:
+    def update(
+        self, regime: Regime, duration_ms: float, cpu_ratio: float | None, io: IoSample | None
+    ) -> None:
         self.n += 1
         a = 1.0 if self.n == 1 else ALPHA
         self.duration_ms += a * (duration_ms - self.duration_ms)
-        if cpu_ratio is not None:
-            prev = self.cpu_ratio if self.cpu_ratio is not None else cpu_ratio
-            self.cpu_ratio = prev + a * (cpu_ratio - prev)
-        for r in self.votes:
-            self.votes[r] *= 1.0 - ALPHA
-        self.votes[regime] = self.votes.get(regime, 0.0) + ALPHA
+        self.cpu_ratio = _ewma(self.cpu_ratio, cpu_ratio, a)
+        _vote(self.votes, regime)
+        if io is not None:
+            self.n_io += 1
+            b = 1.0 if self.n_io == 1 else ALPHA
+            _vote(self.io_votes, io.io_class)
+            self.disk_bps = _ewma(self.disk_bps, io.disk_bps, b)
+            self.net_bps = _ewma(self.net_bps, io.net_bps, b)
 
     def majority(self) -> tuple[Regime, float]:
         regime, v = max(self.votes.items(), key=lambda kv: kv[1])
         return Regime(regime), v / sum(self.votes.values())
+
+    def io_majority(self) -> IoClass | None:
+        if not self.io_votes:
+            return None
+        return IoClass(max(self.io_votes.items(), key=lambda kv: kv[1])[0])
+
+
+def _ewma(prev: float | None, x: float | None, a: float) -> float | None:
+    if x is None:
+        return prev
+    if prev is None:
+        return x
+    return prev + a * (x - prev)
+
+
+def _vote(votes: dict[str, float], label: str) -> None:
+    for k in votes:
+        votes[k] *= 1.0 - ALPHA
+    votes[label] = votes.get(label, 0.0) + ALPHA
 
 
 class Profiles:
@@ -181,11 +237,12 @@ class Profiles:
         regime: Regime,
         duration_ms: float,
         cpu_ratio: float | None = None,
+        io: IoSample | None = None,
     ) -> None:
         if regime == Regime.UNKNOWN:
             return
         for k in {key, f"name:{name}"}:
-            self.stats.setdefault(k, Stats()).update(regime, duration_ms, cpu_ratio)
+            self.stats.setdefault(k, Stats()).update(regime, duration_ms, cpu_ratio, io)
 
     def predict(self, key: str, name: str | None = None) -> Prediction | None:
         """Regime and duration for ``key``, or None with no history at all. The regime is
@@ -193,7 +250,10 @@ class Profiles:
         s = self.stats.get(key)
         if s is not None and s.n >= self.min_n:
             regime, share = s.majority()
-            return Prediction(regime, share * s.n / (s.n + 1), s.duration_ms, "C", s.cpu_ratio)
+            p = Prediction(regime, share * s.n / (s.n + 1), s.duration_ms, "C", s.cpu_ratio)
+            if s.n_io >= self.min_n:
+                p.io_class, p.est_disk_bps, p.est_net_bps = s.io_majority(), s.disk_bps, s.net_bps
+            return p
         coarse = s if s is not None else self.stats.get(f"name:{name}")
         if coarse is None:
             return None
@@ -213,7 +273,14 @@ def refine(rule: Prediction, profile: Prediction | None) -> Prediction:
     ):
         return profile
     return Prediction(
-        rule.regime, rule.confidence, profile.est_duration_ms, rule.source, profile.est_cpu_ratio
+        rule.regime,
+        rule.confidence,
+        profile.est_duration_ms,
+        rule.source,
+        profile.est_cpu_ratio,
+        profile.io_class,
+        profile.est_disk_bps,
+        profile.est_net_bps,
     )
 
 
@@ -243,8 +310,11 @@ class ProfileStore:
         for line in data[:end].splitlines():
             try:
                 o = json.loads(line)
+                io = None
+                if o.get("io"):
+                    io = IoSample(IoClass(o["io"]), o.get("dbps"), o.get("nbps"))
                 self.profiles.update(
-                    o["key"], o.get("name"), Regime(o["regime"]), o["ms"], o.get("cpu")
+                    o["key"], o.get("name"), Regime(o["regime"]), o["ms"], o.get("cpu"), io
                 )
             except (ValueError, KeyError):
                 continue
@@ -257,15 +327,16 @@ class ProfileStore:
         regime: Regime,
         duration_ms: float,
         cpu_ratio: float | None = None,
+        io: IoSample | None = None,
     ) -> None:
         if self.path is None:
-            self.profiles.update(key, name, regime, duration_ms, cpu_ratio)
+            self.profiles.update(key, name, regime, duration_ms, cpu_ratio, io)
             return
-        line = json.dumps(
-            {"key": key, "name": name, "regime": str(regime), "ms": round(duration_ms, 3),
-             "cpu": None if cpu_ratio is None else round(cpu_ratio, 4)},
-            separators=(",", ":"),
-        )  # fmt: skip
+        rec = {"key": key, "name": name, "regime": str(regime), "ms": round(duration_ms, 3),
+               "cpu": None if cpu_ratio is None else round(cpu_ratio, 4)}  # fmt: skip
+        if io is not None:
+            rec |= {"io": str(io.io_class), "dbps": _round(io.disk_bps), "nbps": _round(io.net_bps)}
+        line = json.dumps(rec, separators=(",", ":"))
         with self.path.open("a") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             f.write(line + "\n")
@@ -274,3 +345,7 @@ class ProfileStore:
     def predict(self, key: str, name: str | None = None) -> Prediction | None:
         self.refresh()
         return self.profiles.predict(key, name)
+
+
+def _round(x: float | None) -> float | None:
+    return None if x is None else round(x)

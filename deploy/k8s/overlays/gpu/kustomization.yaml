@@ -1,0 +1,15 @@
+# vLLM on every node labeled regal.io/node-class=gpu (one GPU each). Needs the NVIDIA
+# device plugin, so that nvidia.com/gpu is schedulable; on k3s with the NVIDIA
+# container toolkit installed, also the `nvidia` RuntimeClass that k3s creates.
+#   kubectl label node <gpu-node> regal.io/node-class=gpu
+#   kubectl apply -k deploy/k8s/overlays/gpu
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+  - vllm.yaml
+# Applies to the base's resources too (the base's own `images:` covers only itself).
+images:
+  - name: regal
+    newName: localhost/regal
+    newTag: dev

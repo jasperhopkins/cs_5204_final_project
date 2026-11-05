@@ -1,0 +1,13 @@
+# CPU-only cluster: mock vLLM workers (scripted replies, vLLM-like latency, bounded
+# prefix cache, vLLM /metrics). Runs on kind or any cluster without GPUs.
+#   kubectl apply -k deploy/k8s/overlays/mock
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+  - workers.yaml
+# Applies to the base's resources too (the base's own `images:` covers only itself).
+images:
+  - name: regal
+    newName: localhost/regal
+    newTag: dev

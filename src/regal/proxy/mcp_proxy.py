@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from regal.classify.join import observe
-from regal.classify.profile import ProfileStore, profile_key, refine
+from regal.classify.profile import IoSample, ProfileStore, profile_key, refine
 from regal.classify.rules import predict_tool
 from regal.events import Phase, Regime, StepEvent, ToolInfo
 from regal.node.cgroup import container_cgroup, snapshot_cgroup
@@ -188,7 +188,8 @@ class McpProxy:
             self.node_agent.send({
                 "op": "tool_start", "session_id": ev.session_id, "step_idx": ev.step_idx,
                 "profile_key": key, "regime": str(p.regime), "est_cpu_ratio": p.est_cpu_ratio,
-                "est_duration_ms": p.est_duration_ms,
+                "est_duration_ms": p.est_duration_ms, "io_class": p.io_class,
+                "est_disk_bps": p.est_disk_bps, "est_net_bps": p.est_net_bps,
                 "cgroups": [str(c) for c in self.config.cgroups],
             })  # fmt: skip
         inflight = len(self._pending)
@@ -262,6 +263,9 @@ class McpProxy:
             "regime": str(obs.regime) if obs else None,
             "cpu_s": obs.cpu_s if obs else None,
             "harness_cpu_s": obs.harness_cpu_s if obs else None,
+            "io_class": obs.io_class if obs else None,
+            "disk_bytes": obs.disk_bytes if obs else None,
+            "net_bytes": obs.net_bytes if obs else None,
         })  # fmt: skip
 
     def _learn(self, ev: StepEvent) -> None:
@@ -272,7 +276,15 @@ class McpProxy:
             return
         if ev.tool.is_error or ev.tool.cancelled or ev.tool.concurrent > 1:
             return
-        self.profiles.record(ev.profile_key, ev.name, obs.regime, dur, obs.cpu_ratio)
+        io = None
+        if obs.io_class is not None:
+            secs = dur / 1000
+            io = IoSample(
+                obs.io_class,
+                None if obs.disk_bytes is None else obs.disk_bytes / secs,
+                None if obs.net_bytes is None else obs.net_bytes / secs,
+            )
+        self.profiles.record(ev.profile_key, ev.name, obs.regime, dur, obs.cpu_ratio, io)
 
     def _record_catalog(self, result: dict[str, Any]) -> None:
         for tool in result.get("tools") or []:

@@ -24,6 +24,21 @@ class Regime(StrEnum):
     UNKNOWN = "UNKNOWN"
 
 
+class IoClass(StrEnum):
+    """How much shared I/O bandwidth a tool step uses, orthogonal to its regime.
+
+    A ``CPU_TOOL`` or ``IO_TOOL`` step is ``LIGHT`` when it moves little data (``ls``,
+    ``cat`` of a source file, ``sleep``): it contends for nothing a neighbor needs.
+    ``DISK`` and ``NET`` steps move bulk data (``pip install``, ``git clone``, a dataset
+    copy) and slow down other bulk steps placed on the same disk or link. Bulk copies
+    on fast SSDs often run CPU-bound, so this can't be read off the regime.
+    """
+
+    LIGHT = "light"
+    DISK = "disk"
+    NET = "net"
+
+
 StepKind = Literal["llm", "tool"]
 LlmTarget = Literal["local", "remote"]
 
@@ -62,6 +77,10 @@ class Prediction:
     # Expected CPU cores the call uses while it runs (EWMA of observed on-CPU ratio), when
     # the profile has one. The node agent sums it over in-flight calls.
     est_cpu_ratio: float | None = None
+    # Expected bandwidth class and disk/network throughput (bytes/s) while the call runs.
+    io_class: IoClass | None = None
+    est_disk_bps: float | None = None
+    est_net_bps: float | None = None
 
 
 @dataclass(slots=True)
@@ -70,8 +89,15 @@ class Observation:
     confidence: float
     cpu_ratio: float | None = None
     blocked_frac: float | None = None
+    # Bytes to or from block devices, buffered writes included as soon as they are
+    # written (they reach the device seconds later, often after the step).
     disk_bytes: int | None = None
     other_io_bytes: int | None = None  # rchar+wchar minus disk: sockets, pipes, page cache
+    net_bytes: int | None = None  # rx+tx on the sandbox's own interfaces (not lo)
+    # Seconds in which some task of the sandbox stalled on I/O (cgroup io.pressure). High
+    # values mean the step waited on a device, its own traffic or a neighbor's.
+    io_stall_s: float | None = None
+    io_class: IoClass | None = None
     gpu_util: float | None = None
     n_samples: int = 0
     cpu_s: float | None = None  # CPU seconds of the classified work during the step
@@ -90,6 +116,7 @@ class LlmInfo:
     completion_tokens: int | None = None
     finish_reason: str | None = None
     requested_tools: list[str] = field(default_factory=list)
+    worker: str | None = None  # inference worker that served the call (x-regal-worker)
 
 
 @dataclass(slots=True)
@@ -155,12 +182,16 @@ class StepEvent:
             d["prev_return"] = Stamp(**d["prev_return"])
         if d.get("predicted") is not None:
             p = d["predicted"]
-            d["predicted"] = Prediction(**{**p, "regime": Regime(p["regime"])})
+            d["predicted"] = Prediction(**{**p, "regime": Regime(p["regime"]), **_io(p)})
         if d.get("observed") is not None:
             o = d["observed"]
-            d["observed"] = Observation(**{**o, "regime": Regime(o["regime"])})
+            d["observed"] = Observation(**{**o, "regime": Regime(o["regime"]), **_io(o)})
         if d.get("llm") is not None:
             d["llm"] = LlmInfo(**d["llm"])
         if d.get("tool") is not None:
             d["tool"] = ToolInfo(**d["tool"])
         return cls(**d)
+
+
+def _io(d: dict[str, Any]) -> dict[str, IoClass]:
+    return {"io_class": IoClass(d["io_class"])} if d.get("io_class") else {}
