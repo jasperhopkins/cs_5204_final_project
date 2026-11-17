@@ -13,6 +13,10 @@ is replaced by ``regal-mock-llm`` (no GPU needed):
                regal-collector (approach E) ──► merged.jsonl
                regal-node-agent (in-flight tool calls, node headroom)
 
+With ``--tool-node``, every sandbox and its MCP proxy run behind ``regal-tool-node``
+instead, reached over MCP Streamable HTTP, as they would be on a remote tool node. The
+same checks apply, plus checks on the client-side call log and the network handoff.
+
 Sessions run first one after another (profiles warm up), then concurrently (session
 isolation, per-container attribution under contention). Every scripted reply carries
 the ground-truth regime of its command, so the driver checks each component's output
@@ -380,6 +384,41 @@ def validate(out: Path, script: dict, seq: list[str], par: list[str], lines: lis
     return c
 
 
+def remote_checks(out: Path, sessions: list[str]) -> list[str]:
+    """Tool-node mode: every call the client made has a server-side event with the same
+    JSON-RPC id, and the network handoff (client round trip minus the node's RECV to
+    RETURN) is reported."""
+    lines, missing, handoff = [], [], []
+    for s in sessions:
+        path = out / s / "tool_client.jsonl"
+        calls = [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+        events = {e.tool.request_id: e for e in load_events(out / s / "tool_events.jsonl")}
+        if not calls or len(calls) != len(events):
+            missing.append(f"{s}: {len(calls)} calls vs {len(events)} events")
+            continue
+        for call in calls:
+            ev = events.get(call["request_id"])
+            if ev is None:
+                missing.append(f"{s}: no event for request {call['request_id']}")
+                continue
+            handoff.append(call["client_ms"] - ev.duration_ms())
+    lines.append(
+        "client call log matches the node's tool events: "
+        + ("ok" if not missing else f"FAIL {missing[:3]}")
+    )
+    if handoff:
+        handoff.sort()
+        p50 = statistics.median(handoff)
+        p90 = handoff[min(len(handoff) - 1, int(0.9 * len(handoff)))]
+        lines.append(
+            f"network handoff per call is positive and small: "
+            f"{'ok' if 0 <= handoff[0] and p50 < 50 else 'FAIL'} "
+            f"(client minus node RECV->RETURN over {len(handoff)} calls: "
+            f"min {handoff[0]:.1f} ms, P50 {p50:.1f} ms, P90 {p90:.1f} ms)"
+        )
+    return lines
+
+
 def summary(out: Path, sessions: list[str]) -> str:
     rows = [
         f"{'session':12} {'wall_s':>7} {'GPU_INFER':>9} {'CPU_TOOL':>9} {'IO_TOOL':>9} {'ORCH':>6}"
@@ -407,6 +446,9 @@ def main() -> None:
     ap.add_argument("--sequential", type=int, default=3)
     ap.add_argument("--parallel", type=int, default=2)
     ap.add_argument("--out", type=Path)
+    ap.add_argument(
+        "--tool-node", action="store_true", help="run sandboxes through regal-tool-node"
+    )
     args = ap.parse_args()
     if args.sequential < 2 or args.sequential + args.parallel <= MIN_N:
         ap.error(f"need --sequential >= 2 and more than {MIN_N} sessions in total")
@@ -468,6 +510,32 @@ def main() -> None:
     node_url = f"http://127.0.0.1:{node_port}/v1/node"
     wait_until(lambda: sock.exists(), "collector socket")
     wait_until(lambda: node_sock.exists() and httpx.get(node_url).status_code == 200, "node agent")
+    tool_url = None
+    if args.tool_node:
+        tool_port = free_port()
+        tool_url = f"http://127.0.0.1:{tool_port}"
+        services.append(
+            Service(
+                "tool_node",
+                [
+                    py,
+                    "-m",
+                    "regal.tools.node",
+                    "--port",
+                    str(tool_port),
+                    "--out",
+                    str(out / "tool-node"),
+                    "--profile",
+                    str(profile),
+                    "--bus",
+                    str(sock),
+                    "--node-agent",
+                    str(node_sock),
+                ],
+                out,
+            )  # fmt: skip
+        )
+        wait_until(lambda: httpx.get(f"{tool_url}/healthz").status_code == 200, "tool node")
     services.append(
         Service(
             "llm_proxy",
@@ -514,12 +582,11 @@ def main() -> None:
         "text",
         "--out",
         str(out),
-        "--profile",
-        str(profile),
-        "--bus",
-        str(sock),
-        "--node-agent",
-        str(node_sock),
+        *(
+            ["--tool-node", tool_url]
+            if tool_url
+            else ["--profile", str(profile), "--bus", str(sock), "--node-agent", str(node_sock)]
+        ),
         "--step-limit",
         str(len(script["replies"]) + 5),
     ]
@@ -606,12 +673,15 @@ def main() -> None:
         f"{left_inflight} left)"
     )
     hygiene.append(f"node socket removed: {'ok' if not node_sock.exists() else 'FAIL'}")
+    if tool_url:
+        hygiene += remote_checks(out, seq + par)
 
     checks = validate(out, script, seq, par, hygiene)
     report = (
         f"REGAL mock deployment: {out.relative_to(ROOT)} ({wall:.0f} s, "
         f"{len(seq)} sequential + {len(par)} concurrent sessions, "
-        f"{len(script['replies'])} steps each)\n\n"
+        f"{len(script['replies'])} steps each, "
+        f"{'sandboxes on regal-tool-node' if tool_url else 'local sandboxes'})\n\n"
         f"{summary(out, seq + par)}\n\nChecks:\n{checks.render()}\n\n"
         f"RESULT: {'PASS' if checks.ok else 'FAIL'}\n"
     )

@@ -6,13 +6,17 @@
 LLM calls go to the LLM proxy (tagged with the session header); bash actions go
 through regal-mcp-proxy into a sandboxed Podman container. Each run writes
 ``traces/<session>/``: tool events, tool catalog, trajectory, and result.json.
+
+With ``--tool-node URL`` the sandbox (and its MCP proxy) runs on a ``regal-tool-node``,
+possibly on another node; the tool node then owns ``--profile``/``--bus``/
+``--node-agent`` for its proxies, and the runner adds ``tool_client.jsonl`` (client-side
+call times) to the session's directory.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import time
 import uuid
 from pathlib import Path
@@ -67,6 +71,10 @@ def run_one(args: argparse.Namespace, session: str, task: str, model_name: str) 
         events_path=str(out / "tool_events.jsonl"),
         catalog_path=str(out / "tool_catalog.json"),
         setup_dir=str(args.task_dir) if args.task_dir else None,
+        tool_node=args.tool_node,
+        cpus=4,
+        memory="4g",
+        network=args.network,
         proxy_args=[
             *(["--profile", str(args.profile)] if args.profile else []),
             *(["--bus", str(args.bus)] if args.bus else []),
@@ -88,15 +96,7 @@ def run_one(args: argparse.Namespace, session: str, task: str, model_name: str) 
     wall_s = time.monotonic() - t0
     try:
         # Checked directly with `podman exec`, outside the MCP proxy, so it isn't in the trace.
-        solved = None
-        if args.check:
-            check = subprocess.run(
-                [env.config.executable, "exec", "-w", "/work", env.container_id,
-                 "bash", "-c", args.check],
-                capture_output=True,
-                timeout=300,
-            )  # fmt: skip
-            solved = check.returncode == 0
+        solved = env.run_check(args.check) == 0 if args.check else None
     finally:
         env.cleanup()
     summary = {
@@ -106,6 +106,7 @@ def run_one(args: argparse.Namespace, session: str, task: str, model_name: str) 
         "exit_status": result.get("exit_status"),
         "llm_calls": agent.n_calls,
         "solved": solved,
+        "tool_node": env.node_id if args.tool_node else None,
         "wall_s": round(wall_s, 1),
     }
     (out / "result.json").write_text(json.dumps(summary, indent=2))
@@ -151,7 +152,18 @@ def main() -> None:
     ap.add_argument(
         "--node-agent", type=Path, help="node agent socket the MCP proxies report calls to"
     )
+    ap.add_argument(
+        "--tool-node",
+        help="run the sandbox on this regal-tool-node (base URL; token from "
+        "$REGAL_TOOL_NODE_TOKEN) instead of locally",
+    )
     args = ap.parse_args()
+    if args.tool_node and (args.profile or args.bus or args.node_agent):
+        print(
+            "note: with --tool-node, --profile/--bus/--node-agent are the tool node's "
+            "options; ignored here",
+            flush=True,
+        )
 
     task = args.task or (args.task_dir / "TASK.md").read_text()
     if args.check is None and args.task_dir and (args.task_dir / "check.sh").exists():
