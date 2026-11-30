@@ -17,6 +17,11 @@ With ``--tool-node``, every sandbox and its MCP proxy run behind ``regal-tool-no
 instead, reached over MCP Streamable HTTP, as they would be on a remote tool node. The
 same checks apply, plus checks on the client-side call log and the network handoff.
 
+With ``--scheduler`` (implies ``--tool-node``), each session is first admitted by
+``regal-scheduler``, and LLM calls go proxy -> ``regal-router`` -> mock with the
+session's assigned worker in ``x-regal-pin``. Extra checks: every session is admitted
+and released, the router honoured every pin, and the scheduler learned the task's demand.
+
 Sessions run first one after another (profiles warm up), then concurrently (session
 isolation, per-container attribution under contention). Every scripted reply carries
 the ground-truth regime of its command, so the driver checks each component's output
@@ -419,6 +424,26 @@ def remote_checks(out: Path, sessions: list[str]) -> list[str]:
     return lines
 
 
+def scheduler_checks(out: Path, sessions: list[str]) -> list[str]:
+    log = [json.loads(x) for x in (out / "sched.jsonl").read_text().splitlines()]
+    admitted = sorted(r["session"] for r in log if r["event"] == "admit")
+    released = sorted(r["session"] for r in log if r["event"] == "release")
+    learned = [r["learned_cores"] for r in log if r["event"] == "release"]
+    routes = [json.loads(x) for x in (out / "router.jsonl").read_text().splitlines()]
+    mine = [r for r in routes if r["session_id"] in sessions]
+    pinned = sum(r["reason"] == "pinned" for r in mine)
+    return [
+        "scheduler admitted and released every session: "
+        + ("ok" if admitted == released == sorted(sessions) else f"FAIL {admitted} {released}"),
+        "scheduler learned the task's CPU demand from every sandbox: "
+        + ("ok" if len(learned) == len(sessions) and all(x is not None for x in learned)
+           else "FAIL")
+        + f" (cores per session: {', '.join(f'{x:.2f}' for x in learned if x is not None)})",
+        f"router honoured the session's pinned worker: "
+        f"{'ok' if mine and pinned == len(mine) else 'FAIL'} ({pinned}/{len(mine)} calls)",
+    ]  # fmt: skip
+
+
 def summary(out: Path, sessions: list[str]) -> str:
     rows = [
         f"{'session':12} {'wall_s':>7} {'GPU_INFER':>9} {'CPU_TOOL':>9} {'IO_TOOL':>9} {'ORCH':>6}"
@@ -449,7 +474,13 @@ def main() -> None:
     ap.add_argument(
         "--tool-node", action="store_true", help="run sandboxes through regal-tool-node"
     )
+    ap.add_argument(
+        "--scheduler",
+        action="store_true",
+        help="admit sessions through regal-scheduler and route LLM calls via regal-router",
+    )
     args = ap.parse_args()
+    args.tool_node = args.tool_node or args.scheduler
     if args.sequential < 2 or args.sequential + args.parallel <= MIN_N:
         ap.error(f"need --sequential >= 2 and more than {MIN_N} sessions in total")
 
@@ -536,6 +567,57 @@ def main() -> None:
             )  # fmt: skip
         )
         wait_until(lambda: httpx.get(f"{tool_url}/healthz").status_code == 200, "tool node")
+    upstream = f"http://127.0.0.1:{llm_port}"
+    sched_url = None
+    if args.scheduler:
+        router_port, sched_port = free_port(), free_port()
+        services.append(
+            Service(
+                "router",
+                [
+                    py,
+                    "-m",
+                    "regal.router.gateway",
+                    "--worker",
+                    upstream,
+                    "--policy",
+                    "round_robin",
+                    "--port",
+                    str(router_port),
+                    "--log",
+                    str(out / "router.jsonl"),
+                ],
+                out,
+            )  # fmt: skip
+        )
+        cluster = {"worker_max_sessions": 0, "nodes": [
+            {"name": "node0", "class": "gpu", "tool_node": tool_url, "workers": [upstream]},
+        ]}  # fmt: skip
+        (out / "cluster.json").write_text(json.dumps(cluster, indent=2))
+        services.append(
+            Service(
+                "scheduler",
+                [
+                    py,
+                    "-m",
+                    "regal.sched.service",
+                    "--cluster",
+                    str(out / "cluster.json"),
+                    "--policy",
+                    "regal",
+                    "--port",
+                    str(sched_port),
+                    "--log",
+                    str(out / "sched.jsonl"),
+                ],
+                out,
+            )  # fmt: skip
+        )
+        router = f"http://127.0.0.1:{router_port}"
+        sched_url = f"http://127.0.0.1:{sched_port}"
+        wait_until(lambda: httpx.get(f"{router}/readyz").status_code == 200, "router")
+        wait_until(lambda: httpx.get(f"{sched_url}/healthz").status_code == 200, "scheduler")
+        upstream = router
     services.append(
         Service(
             "llm_proxy",
@@ -543,8 +625,9 @@ def main() -> None:
                 py,
                 "-m",
                 "regal.proxy",
+                *(["--forward-session"] if args.scheduler else []),
                 "--upstream",
-                f"http://127.0.0.1:{llm_port}",
+                upstream,
                 "--port",
                 str(proxy_port),
                 "--events",
@@ -583,7 +666,9 @@ def main() -> None:
         "--out",
         str(out),
         *(
-            ["--tool-node", tool_url]
+            ["--scheduler", sched_url, "--workload", "toy_primes"]
+            if sched_url
+            else ["--tool-node", tool_url]
             if tool_url
             else ["--profile", str(profile), "--bus", str(sock), "--node-agent", str(node_sock)]
         ),
@@ -675,13 +760,16 @@ def main() -> None:
     hygiene.append(f"node socket removed: {'ok' if not node_sock.exists() else 'FAIL'}")
     if tool_url:
         hygiene += remote_checks(out, seq + par)
+    if sched_url:
+        hygiene += scheduler_checks(out, seq + par)
 
     checks = validate(out, script, seq, par, hygiene)
     report = (
         f"REGAL mock deployment: {out.relative_to(ROOT)} ({wall:.0f} s, "
         f"{len(seq)} sequential + {len(par)} concurrent sessions, "
         f"{len(script['replies'])} steps each, "
-        f"{'sandboxes on regal-tool-node' if tool_url else 'local sandboxes'})\n\n"
+        f"{'sandboxes on regal-tool-node' if tool_url else 'local sandboxes'}"
+        f"{', admitted by regal-scheduler' if sched_url else ''})\n\n"
         f"{summary(out, seq + par)}\n\nChecks:\n{checks.render()}\n\n"
         f"RESULT: {'PASS' if checks.ok else 'FAIL'}\n"
     )

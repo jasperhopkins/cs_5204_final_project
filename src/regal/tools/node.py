@@ -14,6 +14,8 @@ Endpoints (JSON unless noted):
     POST   /v1/sandboxes                 create {session, image, cwd, cpus, memory,
                                          network, env, interpreter}
     GET    /v1/sandboxes                 list
+    GET    /v1/node                      load: cores, busy cores, sandboxes (for placement)
+    GET    /v1/sandboxes/{id}            one sandbox, live or retired, with its CPU use
     PUT    /v1/sandboxes/{id}/files      tar archive body, extracted at ?path= (default cwd)
     POST   /v1/sandboxes/{id}/mcp        MCP Streamable HTTP (JSON responses only)
     POST   /v1/sandboxes/{id}/exec       untraced command, for graders {command, cwd, timeout}
@@ -21,6 +23,12 @@ Endpoints (JSON unless noted):
     GET    /v1/sandboxes/{id}/catalog    its tools/list catalog
     DELETE /v1/sandboxes/{id}            stop the proxy, remove the container
     GET    /healthz
+
+With ``--cpuset``, every sandbox is pinned to those CPUs (``podman run --cpuset-cpus``),
+so several tool nodes on one host behave like separate nodes for CPU contention, and
+the node reports its cores as the size of that set. Each sandbox's CPU use is read from
+its container cgroup (``cpu.stat``) once a second; ``GET /v1/node`` reports the cores
+the node's sandboxes kept busy over the last ``LOAD_WINDOW_S`` seconds.
 
 Events and the catalog stay readable after DELETE (the proxy writes its last events
 while it shuts down), for the most recent ``RETIRED_KEEP`` sandboxes.
@@ -42,6 +50,7 @@ import os
 import re
 import shlex
 import socket
+import subprocess
 import sys
 import time
 import uuid
@@ -56,9 +65,12 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
+from regal.node.cgroup import container_cgroup
+
 DEFAULT_IMAGE = "docker.io/library/python:3.12-slim"
 LINE_LIMIT = 256 * 1024 * 1024  # same as the MCP proxy: tool results can be large
 RETIRED_KEEP = 256
+LOAD_WINDOW_S = 5.0
 
 _SESSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -68,6 +80,29 @@ _UNITS = {"": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
 
 class BadRequest(ValueError):
     pass
+
+
+def parse_cpuset(value: str) -> set[int]:
+    """``"8-11,14"`` -> {8, 9, 10, 11, 14}, the format of cgroup ``cpuset.cpus``."""
+    cpus: set[int] = set()
+    for part in value.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        lo, _, hi = part.partition("-")
+        cpus.update(range(int(lo), int(hi or lo) + 1))
+    return cpus
+
+
+def _cgroup_cpu_s(cg: Path) -> float | None:
+    try:
+        for line in (cg / "cpu.stat").read_text().splitlines():
+            key, _, value = line.partition(" ")
+            if key == "usage_usec":
+                return int(value) / 1e6
+    except (OSError, ValueError):
+        return None
+    return None
 
 
 def parse_memory(value: str | int) -> int:
@@ -91,6 +126,10 @@ class NodePolicy:
     container_timeout: str = "2h"
     max_upload_bytes: int = 512 << 20
     max_exec_timeout_s: int = 600
+    cpuset: str | None = None  # pin every sandbox to these CPUs
+
+    def cores(self) -> int:
+        return len(parse_cpuset(self.cpuset)) if self.cpuset else (os.cpu_count() or 1)
 
 
 @dataclass(slots=True)
@@ -201,6 +240,15 @@ class Sandbox:
         self._write_lock = asyncio.Lock()
         self._reader: asyncio.Task | None = None
         self.dead: str | None = None
+        self.cgroup: Path | None = None
+        self.cpu_s = 0.0  # container CPU seconds, last read
+        self.tool_s = 0.0  # wall seconds spent in tools/call requests
+        self.closed: float | None = None  # wall time of DELETE
+
+    def read_cpu(self) -> float:
+        if self.cgroup is not None and (v := _cgroup_cpu_s(self.cgroup)) is not None:
+            self.cpu_s = v
+        return self.cpu_s
 
     async def start_proxy(self, runtime: str, opts: ProxyOptions) -> None:
         py = sys.executable
@@ -280,6 +328,8 @@ class Sandbox:
                 await self.proc.wait()
         if self._reader is not None:
             await asyncio.gather(self._reader, return_exceptions=True)
+        self.read_cpu()  # last reading, before the cgroup goes away
+        self.closed = time.time()
         await _run(runtime, "rm", "-f", "-t", "0", self.container, timeout=60)
 
     def info(self) -> dict[str, Any]:
@@ -294,7 +344,10 @@ class Sandbox:
             "container": self.container,
             "created": self.created,
             "idle_s": round(time.monotonic() - self.last_used, 1),
-            "alive": self.dead is None,
+            "alive": self.dead is None and self.closed is None,
+            "cpu_s": round(self.cpu_s, 3),
+            "tool_s": round(self.tool_s, 3),
+            "active_s": round((self.closed or time.time()) - self.created, 3),
             "mcp": f"/v1/sandboxes/{self.id}/mcp",
         }
 
@@ -314,6 +367,12 @@ class ToolNode:
         self.sandboxes: dict[str, Sandbox] = {}
         self.retired: OrderedDict[str, Sandbox] = OrderedDict()
         self._reserved = 0  # creates in progress, counted against max_sandboxes
+        # (monotonic time, cumulative CPU seconds of all sandboxes ever) samples
+        self._cpu_samples: list[tuple[float, float]] = []
+        self._retired_cpu_s = 0.0
+        # Sandboxes being deleted: out of `sandboxes` (no new calls) but their CPU still
+        # counts toward the node's total until it moves into `_retired_cpu_s`.
+        self._closing: dict[str, Sandbox] = {}
 
     # lifecycle
 
@@ -338,6 +397,7 @@ class ToolNode:
             "-w", "/",  # Podman refuses a -w that doesn't exist in the image
             *net,
             f"--cpus={spec.cpus:g}",
+            *([f"--cpuset-cpus={self.policy.cpuset}"] if self.policy.cpuset else []),
             f"--memory={spec.memory}",
             spec.image, "sleep", self.policy.container_timeout,
             timeout=600,  # may pull the image
@@ -351,6 +411,8 @@ class ToolNode:
             code, out = await _run(rt, "exec", container, "mkdir", "-p", spec.cwd)
             if code != 0:
                 raise RuntimeError(f"mkdir {spec.cwd} failed: {out.strip()[-500:]}")
+            with contextlib.suppress(OSError, RuntimeError, subprocess.SubprocessError):
+                sbx.cgroup = await asyncio.to_thread(container_cgroup, container, rt)
             await sbx.start_proxy(rt, self.proxy)
         except BaseException:
             await sbx.close(rt)
@@ -362,7 +424,13 @@ class ToolNode:
         sbx = self.sandboxes.pop(sid, None)
         if sbx is None:
             return False
-        await sbx.close(self.policy.runtime)
+        self._closing[sid] = sbx
+        try:
+            await sbx.close(self.policy.runtime)
+        finally:
+            # Same event-loop turn: the CPU moves from closing to retired at once.
+            del self._closing[sid]
+            self._retired_cpu_s += sbx.cpu_s
         self.retired[sid] = sbx
         while len(self.retired) > RETIRED_KEEP:
             self.retired.popitem(last=False)
@@ -370,6 +438,39 @@ class ToolNode:
 
     async def shutdown(self) -> None:
         await asyncio.gather(*(self.delete(sid) for sid in list(self.sandboxes)))
+
+    def sample_load(self) -> None:
+        """Runs on the event loop (a few small cgroup reads), so it never sees a sandbox
+        halfway between live, closing and retired."""
+        now = time.monotonic()
+        live = [*self.sandboxes.values(), *self._closing.values()]
+        total = self._retired_cpu_s + sum(s.read_cpu() for s in live)
+        self._cpu_samples.append((now, total))
+        while len(self._cpu_samples) > 2 and now - self._cpu_samples[1][0] >= LOAD_WINDOW_S:
+            self._cpu_samples.pop(0)
+
+    def busy_cores(self) -> float | None:
+        if len(self._cpu_samples) < 2:
+            return None
+        (t0, c0), (t1, c1) = self._cpu_samples[0], self._cpu_samples[-1]
+        return max(0.0, (c1 - c0) / (t1 - t0)) if t1 > t0 else None
+
+    def load(self) -> dict[str, Any]:
+        busy = self.busy_cores()
+        return {
+            "node_id": self.proxy.node_id,
+            "cores": self.policy.cores(),
+            "cpuset": self.policy.cpuset,
+            "busy_cores": None if busy is None else round(busy, 3),
+            "window_s": LOAD_WINDOW_S,
+            "sandboxes": len(self.sandboxes) + self._reserved,
+            "max_sandboxes": self.policy.max_sandboxes,
+        }
+
+    async def load_loop(self, interval_s: float = 1.0) -> None:
+        while True:
+            self.sample_load()
+            await asyncio.sleep(interval_s)
 
     async def reap_loop(self, interval_s: float = 30.0) -> None:
         while True:
@@ -390,14 +491,17 @@ class ToolNode:
         @contextlib.asynccontextmanager
         async def lifespan(app: Starlette):
             reaper = asyncio.create_task(self.reap_loop())
+            sampler = asyncio.create_task(self.load_loop())
             try:
                 yield
             finally:
                 reaper.cancel()
+                sampler.cancel()
                 await self.shutdown()
 
         routes = [
             Route("/healthz", self._healthz),
+            Route("/v1/node", self._node, methods=["GET"]),
             Route("/v1/sandboxes", self._list, methods=["GET"]),
             Route("/v1/sandboxes", self._create_route, methods=["POST"]),
             Route("/v1/sandboxes/{sid}", self._get, methods=["GET"]),
@@ -428,9 +532,16 @@ class ToolNode:
             }
         )
 
+    async def _node(self, request: Request) -> Response:
+        return JSONResponse(self.load())
+
     async def _get(self, request: Request) -> Response:
-        sbx = self._sandbox(request)
-        return JSONResponse(sbx.info()) if sbx else _not_found()
+        sbx = self._known(request.path_params["sid"])
+        if sbx is None:
+            return _not_found()
+        if sbx.closed is None:
+            sbx.read_cpu()
+        return JSONResponse(sbx.info())
 
     async def _create_route(self, request: Request) -> Response:
         try:
@@ -528,6 +639,7 @@ class ToolNode:
             return _rpc_error(None, -32600, "invalid request", status=400)
 
         results: list[asyncio.Future | dict] = []
+        tool_calls = []
         try:
             for msg in msgs:
                 try:
@@ -537,8 +649,14 @@ class ToolNode:
                     continue
                 if fut is not None:
                     results.append(fut)
+                    if msg.get("method") == "tools/call":
+                        tool_calls.append(fut)
             if not results:
                 return Response(status_code=202)  # only notifications or responses
+            t0 = time.monotonic()
+            if tool_calls:  # time spent in tools: the scheduler's CPU-intensity signal
+                await asyncio.gather(*tool_calls, return_exceptions=True)
+                sbx.tool_s += time.monotonic() - t0
             replies = [r if isinstance(r, dict) else await r for r in results]
         except RuntimeError as e:  # the proxy died
             return _rpc_error(msgs[0].get("id"), -32603, str(e), status=502)
@@ -599,6 +717,7 @@ def main() -> None:
     g.add_argument("--max-cpus", type=float, default=p.max_cpus)
     g.add_argument("--max-memory", default="8g")
     g.add_argument("--max-sandboxes", type=int, default=p.max_sandboxes)
+    g.add_argument("--cpuset", help="pin sandboxes to these CPUs, e.g. 8-11")
     g.add_argument("--idle-timeout", type=float, default=p.idle_timeout_s, help="seconds")
     g = ap.add_argument_group("node-local services for each sandbox's MCP proxy")
     g.add_argument("--profile", help="approach-C observation log (JSONL)")
@@ -622,7 +741,10 @@ def main() -> None:
         max_memory=parse_memory(args.max_memory),
         max_sandboxes=args.max_sandboxes,
         idle_timeout_s=args.idle_timeout,
+        cpuset=args.cpuset,
     )
+    if args.cpuset:
+        parse_cpuset(args.cpuset)  # fail fast on a malformed set
     proxy = ProxyOptions(
         node_id=args.node_id,
         profile=args.profile,

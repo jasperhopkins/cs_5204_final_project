@@ -102,3 +102,29 @@ async def test_decode_slots_queue_requests_and_metrics_report_them():
         assert (snap.running, snap.waiting) == (0, 0)
         assert snap.prefix_hits > 0 and snap.prefix_queries > snap.prefix_hits
         assert 0 < snap.kv_cache_usage < 1
+
+
+async def test_engine_mode_burns_host_cpu_per_step_and_reports_it():
+    engine = LatencyModel(ttft_ms=1, prefill_ms_per_1k=0, tpot_ms=1, host_cpu_ms=2)
+    app = create_app(SCRIPT, engine)
+    msgs = [{"role": "user", "content": "task"}]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://mock"
+    ) as c:
+        plain = (await c.post("/v1/chat/completions", json={"messages": msgs})).json()
+        assert "```mswea_bash_command\nls\n```" in plain["choices"][0]["message"]["content"]
+        r = await c.post("/v1/chat/completions",
+                         json={"messages": msgs, "stream": True,
+                               "stream_options": {"include_usage": True}})  # fmt: skip
+        chunks = [json.loads(x[6:]) for x in r.text.split("\n\n") if x.startswith("data: {")]
+        text = "".join(ch["choices"][0]["delta"].get("content", "")
+                       for ch in chunks if ch["choices"])  # fmt: skip
+        assert text == plain["choices"][0]["message"]["content"]
+        metrics = (await c.get("/metrics")).text
+    values = dict(line.rsplit(" ", 1) for line in metrics.splitlines() if line.startswith("regal:"))
+    tokens = plain["usage"]["completion_tokens"]
+    # One step per token plus a prefill step, for each of the two requests (they may batch).
+    assert float(values["regal:engine_steps_total"]) >= tokens + 1
+    assert float(values["regal:engine_host_cpu_seconds_total"]) >= 0.002 * (tokens + 1) * 0.9
+    assert float(values["regal:engine_host_stretch"]) >= 1.0
+    assert float(values["regal:engine_busy_seconds_total"]) > 0

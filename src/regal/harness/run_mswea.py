@@ -11,6 +11,11 @@ With ``--tool-node URL`` the sandbox (and its MCP proxy) runs on a ``regal-tool-
 possibly on another node; the tool node then owns ``--profile``/``--bus``/
 ``--node-agent`` for its proxies, and the runner adds ``tool_client.jsonl`` (client-side
 call times) to the session's directory.
+
+With ``--scheduler URL`` each session first asks ``regal-scheduler`` for a placement:
+the tool node for its sandbox and the inference worker for its LLM calls (sent as the
+``x-regal-pin`` header, which ``regal-router`` honours). The session is released when
+it ends, naming its sandbox, so the scheduler learns ``--workload``'s CPU demand.
 """
 
 from __future__ import annotations
@@ -37,9 +42,51 @@ def use_text_actions(mode: str, model_name: str) -> bool:
     return "coder" in model_name.lower()
 
 
+def admit(scheduler: str, session: str, workload: str | None) -> dict:
+    resp = httpx.post(
+        f"{scheduler.rstrip('/')}/v1/sessions",
+        json={"session": session, "workload": workload, "timeout_s": 3600},
+        timeout=3700,
+    )
+    if resp.status_code != 200:
+        raise SystemExit(f"scheduler refused session {session}: {resp.status_code} {resp.text}")
+    return resp.json()
+
+
+def release(scheduler: str, session: str, sandbox: str | None) -> None:
+    try:
+        httpx.delete(
+            f"{scheduler.rstrip('/')}/v1/sessions/{session}",
+            params={"sandbox": sandbox} if sandbox else None,
+            timeout=30,
+        )
+    except httpx.HTTPError as e:
+        print(f"warning: could not release {session}: {e}", flush=True)
+
+
 def run_one(args: argparse.Namespace, session: str, task: str, model_name: str) -> dict:
     out = args.out / session
     out.mkdir(parents=True, exist_ok=True)
+    placement = admit(args.scheduler, session, args.workload) if args.scheduler else None
+    try:
+        return _run_placed(args, session, task, model_name, out, placement)
+    finally:
+        if placement is not None:
+            release(args.scheduler, session, placement.get("sandbox"))
+
+
+def _run_placed(
+    args: argparse.Namespace,
+    session: str,
+    task: str,
+    model_name: str,
+    out: Path,
+    placement: dict | None,
+) -> dict:
+    tool_node = placement["tool_node"] if placement else args.tool_node
+    headers = {"x-regal-session": session}
+    if placement and placement.get("worker"):
+        headers["x-regal-pin"] = placement["worker"]
     text = use_text_actions(args.actions, model_name)
     base = get_config_from_spec("mini_textbased.yaml" if text else "mini.yaml")
     model_cls = LitellmTextbasedModel if text else LitellmModel
@@ -54,7 +101,7 @@ def run_one(args: argparse.Namespace, session: str, task: str, model_name: str) 
                 "api_key": "unused",
                 "max_tokens": args.max_tokens,
                 **({"temperature": args.temperature} if args.temperature is not None else {}),
-                "extra_headers": {"x-regal-session": session},
+                "extra_headers": headers,
             },
         }
     )
@@ -71,7 +118,7 @@ def run_one(args: argparse.Namespace, session: str, task: str, model_name: str) 
         events_path=str(out / "tool_events.jsonl"),
         catalog_path=str(out / "tool_catalog.json"),
         setup_dir=str(args.task_dir) if args.task_dir else None,
-        tool_node=args.tool_node,
+        tool_node=tool_node,
         cpus=4,
         memory="4g",
         network=args.network,
@@ -88,6 +135,8 @@ def run_one(args: argparse.Namespace, session: str, task: str, model_name: str) 
         **agent_cfg
         | {"step_limit": args.step_limit, "cost_limit": 0, "output_path": out / "trajectory.json"},
     )
+    if placement is not None:
+        placement["sandbox"] = env.container_id  # released with the session
     t0 = time.monotonic()
     try:
         result = agent.run(task)
@@ -106,7 +155,16 @@ def run_one(args: argparse.Namespace, session: str, task: str, model_name: str) 
         "exit_status": result.get("exit_status"),
         "llm_calls": agent.n_calls,
         "solved": solved,
-        "tool_node": env.node_id if args.tool_node else None,
+        "tool_node": env.node_id if tool_node else None,
+        **(
+            {
+                "placed_on": placement["node"],
+                "worker": placement["worker"],
+                "queued_ms": placement["queued_ms"],
+            }
+            if placement
+            else {}
+        ),  # fmt: skip
         "wall_s": round(wall_s, 1),
     }
     (out / "result.json").write_text(json.dumps(summary, indent=2))
@@ -157,8 +215,14 @@ def main() -> None:
         help="run the sandbox on this regal-tool-node (base URL; token from "
         "$REGAL_TOOL_NODE_TOKEN) instead of locally",
     )
+    ap.add_argument(
+        "--scheduler", help="ask this regal-scheduler where to run each session (base URL)"
+    )
+    ap.add_argument("--workload", help="workload label the scheduler learns CPU demand for")
     args = ap.parse_args()
-    if args.tool_node and (args.profile or args.bus or args.node_agent):
+    if args.scheduler and args.tool_node:
+        ap.error("--scheduler picks the tool node; don't pass --tool-node too")
+    if (args.tool_node or args.scheduler) and (args.profile or args.bus or args.node_agent):
         print(
             "note: with --tool-node, --profile/--bus/--node-agent are the tool node's "
             "options; ignored here",

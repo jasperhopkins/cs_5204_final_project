@@ -18,11 +18,19 @@ import pytest
 
 from regal.events import Regime, StepEvent
 from regal.harness.mcp_client import McpError, McpHttpClient
-from regal.tools.node import DEFAULT_IMAGE, BadRequest, NodePolicy, SandboxSpec, parse_memory
+from regal.tools.node import (
+    DEFAULT_IMAGE,
+    BadRequest,
+    NodePolicy,
+    SandboxSpec,
+    parse_cpuset,
+    parse_memory,
+)
 from regal.tools.node_client import ToolNodeClient, ToolNodeError
 
 TASK = Path(__file__).parents[1] / "tasks" / "toy_primes"
 TOKEN = "test-token"
+CPUSET = "0-1" if (os.cpu_count() or 1) >= 2 else "0"
 
 
 # --- no Podman needed -------------------------------------------------------------
@@ -114,7 +122,8 @@ def node(tmp_path):
     log = (tmp_path / "tool_node.log").open("w")
     proc = subprocess.Popen(
         [sys.executable, "-m", "regal.tools.node", "--port", str(port), "--node-id",
-         "test-node", "--out", str(tmp_path / "node"), "--max-sandboxes", "2"],
+         "test-node", "--out", str(tmp_path / "node"), "--max-sandboxes", "2",
+         "--cpuset", CPUSET],
         env=os.environ | {"REGAL_TOOL_NODE_TOKEN": TOKEN},
         stdout=log,
         stderr=subprocess.STDOUT,
@@ -249,3 +258,38 @@ def test_node_caps_sandboxes_and_cleans_up_on_shutdown(node):
     client.delete(a["id"])
     assert len(client.http.get("/v1/sandboxes").json()["sandboxes"]) == 1
     # The remaining sandbox is removed when the node shuts down (checked by the fixture).
+
+
+@needs_podman
+def test_sandboxes_are_pinned_and_their_cpu_is_accounted(node):
+    client = ToolNodeClient(node, token=TOKEN)
+    load = client.http.get("/v1/node").json()
+    assert load["cpuset"] == CPUSET and load["cores"] == len(parse_cpuset(CPUSET))
+    sbx = client.create("cpu-acct", cpus=2, memory="256m")
+    try:
+        container = client.http.get(f"/v1/sandboxes/{sbx['id']}").json()["container"]
+        pinned = subprocess.run(
+            ["podman", "inspect", "-f", "{{.HostConfig.CpusetCpus}}", container],
+            capture_output=True, text=True,
+        ).stdout.strip()  # fmt: skip
+        assert pinned == CPUSET
+        burn = "import time\ne = time.process_time() + 1.0\nwhile time.process_time() < e: pass"
+        out = client.exec(sbx["id"], f"python3 -c '{burn}'", timeout=30)
+        assert out["returncode"] == 0, out
+        time.sleep(1.5)  # a load sample after the burn
+        live = client.http.get(f"/v1/sandboxes/{sbx['id']}").json()
+        assert 0.9 <= live["cpu_s"] < 3 and live["alive"]
+        assert live["tool_s"] == 0  # exec is untraced; only MCP tools/call time counts
+        mcp = McpHttpClient(client.mcp_url(sbx["id"]), headers=client.headers)
+        mcp.initialize()
+        mcp.call_tool("bash", {"command": "sleep 0.3", "cwd": "/"})
+        mcp.close()
+        tool_s = client.http.get(f"/v1/sandboxes/{sbx['id']}").json()["tool_s"]
+        assert 0.3 <= tool_s < 2
+        busy = client.http.get("/v1/node").json()["busy_cores"]
+        assert busy is not None and busy > 0.1
+    finally:
+        client.delete(sbx["id"])
+    retired = client.http.get(f"/v1/sandboxes/{sbx['id']}").json()
+    assert not retired["alive"] and retired["cpu_s"] >= live["cpu_s"]
+    assert retired["active_s"] > 1.0

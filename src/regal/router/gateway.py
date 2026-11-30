@@ -56,13 +56,24 @@ from regal.proxy.llm_proxy import (
     record_completion,
     record_sse_line,
 )
-from regal.router.policy import POLICIES, CacheAware, CacheAwareConfig, Policy, RouteRequest
-from regal.router.pool import DnsSource, WorkerPool
+from regal.router.policy import (
+    POLICIES,
+    CacheAware,
+    CacheAwareConfig,
+    Decision,
+    Policy,
+    RouteRequest,
+)
+from regal.router.pool import DnsSource, Worker, WorkerPool
 from regal.sessions import session_id_from
 
+# A session's scheduler-assigned worker (regal-scheduler's pairing), by URL or host:port.
+# Honoured while that worker is a healthy candidate; otherwise the policy decides.
+PIN_HEADER = "x-regal-pin"
 _DROP_REQUEST_HEADERS = frozenset(
-    {"host", "content-length", "connection", "keep-alive", "transfer-encoding", "upgrade"}
-)
+    {"host", "content-length", "connection", "keep-alive", "transfer-encoding", "upgrade",
+     PIN_HEADER}
+)  # fmt: skip
 WORKER_HEADER = "x-regal-worker"
 ROUTE_HEADER = "x-regal-route"
 
@@ -171,7 +182,8 @@ def create_app(
                     status_code=503,
                 )
             t0 = time.monotonic()
-            decision = policy.choose(req, candidates)
+            pinned = _pinned(request.headers.get(PIN_HEADER), candidates)
+            decision = Decision(pinned, "pinned") if pinned else policy.choose(req, candidates)
             loads = {w.name: w.inflight for w in candidates}
             w = decision.worker
             upstream_req = client.build_request(
@@ -269,6 +281,12 @@ def create_app(
             headers=resp_headers,
             background=BackgroundTask(done),
         )
+
+    def _pinned(pin: str | None, candidates: list[Worker]) -> Worker | None:
+        if not pin:
+            return None
+        pin = pin.strip().rstrip("/")
+        return next((w for w in candidates if pin in (w.url, w.name)), None)
 
     async def passthrough(request: Request, path: str) -> Response:
         candidates = pool.candidates(None)
