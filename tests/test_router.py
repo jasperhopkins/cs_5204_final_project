@@ -386,3 +386,20 @@ async def test_client_disconnect_before_streaming_releases_the_worker(tmp_path):
     assert pool.workers["w1:8000"].inflight == 0
     assert len((tmp_path / "d.jsonl").read_text().splitlines()) == 1
     await upstream.aclose()
+
+
+async def test_pin_header_overrides_the_policy_while_the_worker_is_healthy(cluster):
+    build, built = cluster
+    client = await build(RoundRobin())
+    body = {"model": "mock/m", "messages": [{"role": "user", "content": "hi"}]}
+    for pin in ("http://w2:8000", "w2:8000/"):  # by URL or by host:port
+        for _ in range(3):
+            r = await client.post("/v1/chat/completions", json=body,
+                                  headers={"x-regal-pin": pin})  # fmt: skip
+            assert r.headers["x-regal-worker"] == "w2:8000"
+            assert r.headers["x-regal-route"] == "round_robin:pinned"
+    # A pinned worker that is down falls back to the policy.
+    built["transport"].down.add("w2:8000")
+    await built["pool"].refresh()
+    r = await client.post("/v1/chat/completions", json=body, headers={"x-regal-pin": "w2:8000"})
+    assert r.status_code == 200 and r.headers["x-regal-route"] == "round_robin:rr"
