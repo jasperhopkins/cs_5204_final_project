@@ -20,6 +20,11 @@ matched prefix, loads at decision time) and the outcome (status, TTFT, duration,
 and cached tokens), from which the evaluation computes cache reuse and redundant
 prefill per policy.
 
+Per session the router also keeps what its LLM calls cost (calls, prompt, cached and
+completion tokens, seconds in flight) and serves it at ``GET /v1/sessions/{id}``; the
+scheduler reads it when a session ends to learn the workload's GPU demand (D2). The
+most recent ``SESSION_KEEP`` sessions are kept.
+
 Other endpoints: ``GET /v1/models`` (union over healthy workers), ``GET /v1/router``
 (pool and policy state as JSON), ``GET /metrics`` (Prometheus), ``GET /healthz``
 (process up), ``GET /readyz`` (at least one healthy worker). Anything else is passed
@@ -33,7 +38,7 @@ import asyncio
 import contextlib
 import json
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -76,6 +81,32 @@ _DROP_REQUEST_HEADERS = frozenset(
 )  # fmt: skip
 WORKER_HEADER = "x-regal-worker"
 ROUTE_HEADER = "x-regal-route"
+SESSION_KEEP = 20_000
+
+
+class SessionUsage:
+    """LLM cost per session, most recently active ``keep`` sessions."""
+
+    FIELDS = ("calls", "prompt_tokens", "cached_tokens", "completion_tokens", "llm_s")
+
+    def __init__(self, keep: int = SESSION_KEEP) -> None:
+        self.keep = keep
+        self.sessions: OrderedDict[str, dict[str, float]] = OrderedDict()
+
+    def add(self, session: str, info: LlmInfo, seconds: float, worker: str) -> None:
+        u = self.sessions.pop(session, None) or dict.fromkeys(self.FIELDS, 0)
+        u["calls"] += 1
+        u["prompt_tokens"] += info.prompt_tokens or 0
+        u["cached_tokens"] += info.cached_tokens or 0
+        u["completion_tokens"] += info.completion_tokens or 0
+        u["llm_s"] = round(u["llm_s"] + seconds, 6)
+        u["worker"] = worker
+        self.sessions[session] = u
+        while len(self.sessions) > self.keep:
+            self.sessions.popitem(last=False)
+
+    def get(self, session: str) -> dict[str, float] | None:
+        return self.sessions.get(session)
 
 
 def routing_text(path: str, payload: Any) -> str:
@@ -140,6 +171,7 @@ def create_app(
 ) -> Starlette:
     log = log or DecisionLog(None)
     stats = RouterStats()
+    usage = SessionUsage()
     owns_client = client is None
     if client is None:
         client = httpx.AsyncClient(
@@ -240,6 +272,8 @@ def create_app(
                 stats.prompt_tokens[w.name] += info.prompt_tokens
                 stats.cached_tokens[w.name] += info.cached_tokens or 0
             end = time.monotonic()
+            if req.session_id and upstream.status_code < 400:
+                usage.add(req.session_id, info, end - t0, w.name)
             record.update(
                 ttft_ms=round((timing.get("first", end) - t0) * 1000, 3),
                 duration_ms=round((end - t0) * 1000, 3),
@@ -329,6 +363,12 @@ def create_app(
     async def healthz(_: Request) -> PlainTextResponse:
         return PlainTextResponse("ok")
 
+    async def session_usage(request: Request) -> JSONResponse:
+        u = usage.get(request.path_params["session"])
+        if u is None:
+            return JSONResponse({"error": "no such session"}, status_code=404)
+        return JSONResponse({"session": request.path_params["session"], **u})
+
     async def readyz(_: Request) -> PlainTextResponse:
         ready = any(w.healthy for w in pool.workers.values())
         return PlainTextResponse("ok" if ready else "no healthy worker", 200 if ready else 503)
@@ -337,6 +377,7 @@ def create_app(
         routes=[
             Route("/v1/models", models),
             Route("/v1/router", state),
+            Route("/v1/sessions/{session}", session_usage, methods=["GET"]),
             Route("/metrics", metrics),
             Route("/healthz", healthz),
             Route("/readyz", readyz),

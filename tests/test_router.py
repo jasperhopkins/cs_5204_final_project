@@ -403,3 +403,19 @@ async def test_pin_header_overrides_the_policy_while_the_worker_is_healthy(clust
     await built["pool"].refresh()
     r = await client.post("/v1/chat/completions", json=body, headers={"x-regal-pin": "w2:8000"})
     assert r.status_code == 200 and r.headers["x-regal-route"] == "round_robin:rr"
+
+
+async def test_router_keeps_per_session_llm_usage(cluster):
+    build, _ = cluster
+    client = await build(RoundRobin())
+    rs = await run_session(client, "U", turns=3)
+    rs += await run_session(client, "U2", turns=1, stream=True)
+    u = (await client.get("/v1/sessions/U")).json()
+    usage = [r.json()["usage"] for r in rs[:3]]
+    assert u["calls"] == 3 and u["llm_s"] > 0
+    assert u["prompt_tokens"] == sum(x["prompt_tokens"] for x in usage)
+    assert u["completion_tokens"] == sum(x["completion_tokens"] for x in usage)
+    assert u["cached_tokens"] == sum(x["prompt_tokens_details"]["cached_tokens"] for x in usage)
+    streamed = (await client.get("/v1/sessions/U2")).json()
+    assert streamed["calls"] == 1 and streamed["completion_tokens"] > 0
+    assert (await client.get("/v1/sessions/nope")).status_code == 404

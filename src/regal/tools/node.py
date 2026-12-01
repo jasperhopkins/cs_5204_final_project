@@ -22,7 +22,21 @@ Endpoints (JSON unless noted):
     GET    /v1/sandboxes/{id}/events     the sandbox's tool StepEvents (JSONL)
     GET    /v1/sandboxes/{id}/catalog    its tools/list catalog
     DELETE /v1/sandboxes/{id}            stop the proxy, remove the container
+    GET    /v1/datasets                  datasets held here (pinned and staged)
+    GET    /v1/datasets/{name}           one dataset, 404 if not held
+    PUT    /v1/datasets/{name}           tar archive body: stage a dataset here
     GET    /healthz
+
+**D1 signals.** Each sandbox's proxy reports its calls to the tool node's own socket
+(the node-agent protocol; relayed to the real node agent with ``--node-agent``), so
+``GET /v1/node`` carries the cores that calls in flight are *predicted* to use, and each
+sandbox carries its tool steps by observed regime and bandwidth class (``d1``). The
+scheduler learns from these (:mod:`regal.tools.d1`).
+
+**Datasets** (D3b, :mod:`regal.tools.datasets`): a sandbox created with
+``datasets: [name]`` gets each one mounted read-only at ``/data/<name>``. Pinned ones come
+from ``--dataset NAME=PATH``; others are staged by harnesses and cached up to
+``--dataset-cache`` bytes.
 
 With ``--cpuset``, every sandbox is pinned to those CPUs (``podman run --cpuset-cpus``),
 so several tool nodes on one host behave like separate nodes for CPU contention, and
@@ -49,13 +63,16 @@ import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 import uuid
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +83,9 @@ from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
 from regal.node.cgroup import container_cgroup
+from regal.tools.d1 import D1Tracker
+from regal.tools.datasets import NAME as DATASET_NAME
+from regal.tools.datasets import DatasetError, DatasetStore
 
 DEFAULT_IMAGE = "docker.io/library/python:3.12-slim"
 LINE_LIMIT = 256 * 1024 * 1024  # same as the MCP proxy: tool results can be large
@@ -165,6 +185,7 @@ class SandboxSpec:
     network: bool = False
     env: dict[str, str] = field(default_factory=dict)
     interpreter: list[str] = field(default_factory=lambda: ["bash", "-lc"])
+    datasets: list[str] = field(default_factory=list)  # mounted read-only at /data/<name>
 
     @classmethod
     def parse(cls, body: Any, policy: NodePolicy) -> SandboxSpec:
@@ -204,6 +225,11 @@ class SandboxSpec:
         if not (isinstance(interp, list) and interp and all(isinstance(a, str) for a in interp)):
             raise BadRequest("interpreter must be a non-empty list of strings")
         spec.interpreter = interp
+        sets = body.get("datasets") or []
+        if not (isinstance(sets, list) and all(isinstance(d, str) and DATASET_NAME.match(d)
+                                               for d in sets)):  # fmt: skip
+            raise BadRequest("datasets must be a list of dataset names")
+        spec.datasets = list(dict.fromkeys(sets))
         return spec
 
 
@@ -359,11 +385,18 @@ class ToolNode:
         proxy: ProxyOptions,
         out_dir: Path,
         token: str | None = None,
+        datasets: DatasetStore | None = None,
     ) -> None:
         self.policy = policy
         self.proxy = proxy
         self.out_dir = out_dir
         self.token = token
+        self.datasets = datasets or DatasetStore()
+        # The proxies report calls here; the tool node relays them to the node agent.
+        self.d1 = D1Tracker(upstream=proxy.node_agent)
+        self._sock_dir = Path(tempfile.mkdtemp(prefix="regal-tn-"))  # short: AF_UNIX limit
+        self.d1_socket = self._sock_dir / "d1.sock"
+        self._proxy_opts = replace(proxy, node_agent=str(self.d1_socket))
         self.sandboxes: dict[str, Sandbox] = {}
         self.retired: OrderedDict[str, Sandbox] = OrderedDict()
         self._reserved = 0  # creates in progress, counted against max_sandboxes
@@ -379,16 +412,24 @@ class ToolNode:
     async def create(self, spec: SandboxSpec) -> Sandbox:
         if len(self.sandboxes) + self._reserved >= self.policy.max_sandboxes:
             raise BadRequest(f"node is full ({self.policy.max_sandboxes} sandboxes)")
+        try:
+            mounts = self.datasets.acquire(spec.datasets)
+        except DatasetError as e:
+            raise BadRequest(str(e)) from None
         self._reserved += 1
         try:
-            return await self._create(spec)
+            return await self._create(spec, mounts)
+        except BaseException:
+            self.datasets.release(spec.datasets)
+            raise
         finally:
             self._reserved -= 1
 
-    async def _create(self, spec: SandboxSpec) -> Sandbox:
+    async def _create(self, spec: SandboxSpec, mounts: list | None = None) -> Sandbox:
         sid = uuid.uuid4().hex[:12]
         rt = self.policy.runtime
         net = [] if spec.network else ["--network=none"]
+        vols = [a for d in mounts or [] for a in ("-v", f"{d.path}:/data/{d.name}:ro")]
         code, out = await _run(
             rt, "run", "-d", "--rm",
             "--name", f"regal-sbx-{sid}",
@@ -399,6 +440,7 @@ class ToolNode:
             f"--cpus={spec.cpus:g}",
             *([f"--cpuset-cpus={self.policy.cpuset}"] if self.policy.cpuset else []),
             f"--memory={spec.memory}",
+            *vols,
             spec.image, "sleep", self.policy.container_timeout,
             timeout=600,  # may pull the image
         )  # fmt: skip
@@ -413,7 +455,7 @@ class ToolNode:
                 raise RuntimeError(f"mkdir {spec.cwd} failed: {out.strip()[-500:]}")
             with contextlib.suppress(OSError, RuntimeError, subprocess.SubprocessError):
                 sbx.cgroup = await asyncio.to_thread(container_cgroup, container, rt)
-            await sbx.start_proxy(rt, self.proxy)
+            await sbx.start_proxy(rt, self._proxy_opts)
         except BaseException:
             await sbx.close(rt)
             raise
@@ -431,13 +473,30 @@ class ToolNode:
             # Same event-loop turn: the CPU moves from closing to retired at once.
             del self._closing[sid]
             self._retired_cpu_s += sbx.cpu_s
+            self.datasets.release(sbx.spec.datasets)
         self.retired[sid] = sbx
         while len(self.retired) > RETIRED_KEEP:
-            self.retired.popitem(last=False)
+            old = self.retired.popitem(last=False)[1]
+            if not self._session_live(old.spec.session):
+                self.d1.forget(old.spec.session)
         return True
+
+    def _session_live(self, session: str) -> bool:
+        return any(s.spec.session == session for s in self.sandboxes.values()) or any(
+            s.spec.session == session for s in self.retired.values()
+        )
+
+    def info(self, sbx: Sandbox) -> dict[str, Any]:
+        out = sbx.info()
+        out["datasets"] = sbx.spec.datasets
+        out["d1"] = self.d1.session(sbx.spec.session)
+        if sbx.closed is None:
+            out["inflight"] = self.d1.inflight(sbx.spec.session)
+        return out
 
     async def shutdown(self) -> None:
         await asyncio.gather(*(self.delete(sid) for sid in list(self.sandboxes)))
+        self.datasets.clear()
 
     def sample_load(self) -> None:
         """Runs on the event loop (a few small cgroup reads), so it never sees a sandbox
@@ -465,6 +524,10 @@ class ToolNode:
             "window_s": LOAD_WINDOW_S,
             "sandboxes": len(self.sandboxes) + self._reserved,
             "max_sandboxes": self.policy.max_sandboxes,
+            # D1: what the calls running now are predicted to use (approach A/C at
+            # dispatch), ahead of the measured window above
+            "inflight": self.d1.inflight(),
+            "datasets": self.datasets.held(),
         }
 
     async def load_loop(self, interval_s: float = 1.0) -> None:
@@ -490,6 +553,7 @@ class ToolNode:
     def app(self) -> Starlette:
         @contextlib.asynccontextmanager
         async def lifespan(app: Starlette):
+            d1_server = await self.d1.serve(self.d1_socket)
             reaper = asyncio.create_task(self.reap_loop())
             sampler = asyncio.create_task(self.load_loop())
             try:
@@ -498,6 +562,8 @@ class ToolNode:
                 reaper.cancel()
                 sampler.cancel()
                 await self.shutdown()
+                d1_server.close()
+                shutil.rmtree(self._sock_dir, ignore_errors=True)
 
         routes = [
             Route("/healthz", self._healthz),
@@ -511,6 +577,9 @@ class ToolNode:
             Route("/v1/sandboxes/{sid}/events", self._events, methods=["GET"]),
             Route("/v1/sandboxes/{sid}/catalog", self._catalog, methods=["GET"]),
             Route("/v1/sandboxes/{sid}/mcp", self._mcp, methods=["GET", "POST", "DELETE"]),
+            Route("/v1/datasets", self._datasets, methods=["GET"]),
+            Route("/v1/datasets/{name}", self._dataset, methods=["GET"]),
+            Route("/v1/datasets/{name}", self._stage, methods=["PUT"]),
         ]
         app = Starlette(routes=routes, lifespan=lifespan)
         if self.token:
@@ -528,7 +597,7 @@ class ToolNode:
             {
                 "node_id": self.proxy.node_id,
                 "max_sandboxes": self.policy.max_sandboxes,
-                "sandboxes": [s.info() for s in self.sandboxes.values()],
+                "sandboxes": [self.info(s) for s in self.sandboxes.values()],
             }
         )
 
@@ -541,7 +610,7 @@ class ToolNode:
             return _not_found()
         if sbx.closed is None:
             sbx.read_cpu()
-        return JSONResponse(sbx.info())
+        return JSONResponse(self.info(sbx))
 
     async def _create_route(self, request: Request) -> Response:
         try:
@@ -551,7 +620,7 @@ class ToolNode:
             return JSONResponse({"error": str(e)}, status_code=400)
         except (RuntimeError, TimeoutError) as e:
             return JSONResponse({"error": str(e) or "timed out"}, status_code=502)
-        return JSONResponse(sbx.info() | {"node_id": self.proxy.node_id}, status_code=201)
+        return JSONResponse(self.info(sbx) | {"node_id": self.proxy.node_id}, status_code=201)
 
     async def _delete_route(self, request: Request) -> Response:
         ok = await self.delete(request.path_params["sid"])
@@ -601,6 +670,27 @@ class ToolNode:
         except TimeoutError:
             return JSONResponse({"output": "", "returncode": -1, "timed_out": True})
         return JSONResponse({"output": out, "returncode": code, "timed_out": False})
+
+    async def _datasets(self, request: Request) -> Response:
+        return JSONResponse({"node_id": self.proxy.node_id, "datasets": self.datasets.state(),
+                             "cache_bytes": self.datasets.cache_bytes,
+                             "evicted": self.datasets.evicted})  # fmt: skip
+
+    async def _dataset(self, request: Request) -> Response:
+        name = request.path_params["name"]
+        d = self.datasets.sets.get(name)
+        if d is None and name in self.datasets.staging:
+            return JSONResponse({"staging": True}, status_code=202)
+        if d is None:
+            return JSONResponse({"error": "no such dataset"}, status_code=404)
+        return JSONResponse(d.info())
+
+    async def _stage(self, request: Request) -> Response:
+        try:
+            staged, d = await self.datasets.stage(request.path_params["name"], request.stream())
+        except (DatasetError, tarfile.TarError) as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        return JSONResponse(d.info() | {"staged": staged}, status_code=201 if staged else 200)
 
     def _known(self, sid: str) -> Sandbox | None:
         return self.sandboxes.get(sid) or self.retired.get(sid)
@@ -719,6 +809,11 @@ def main() -> None:
     g.add_argument("--max-sandboxes", type=int, default=p.max_sandboxes)
     g.add_argument("--cpuset", help="pin sandboxes to these CPUs, e.g. 8-11")
     g.add_argument("--idle-timeout", type=float, default=p.idle_timeout_s, help="seconds")
+    g = ap.add_argument_group("datasets (mounted read-only at /data/<name>)")
+    g.add_argument("--dataset", action="append", default=[], metavar="NAME=PATH",
+                   help="a dataset that lives on this node (repeatable)")  # fmt: skip
+    g.add_argument("--dataset-cache", default="0",
+                   help="staged datasets to keep, e.g. 20g (0: refuse staging)")  # fmt: skip
     g = ap.add_argument_group("node-local services for each sandbox's MCP proxy")
     g.add_argument("--profile", help="approach-C observation log (JSONL)")
     g.add_argument("--bus", help="collector socket")
@@ -752,7 +847,16 @@ def main() -> None:
         node_agent=args.node_agent,
         interval_ms=args.interval_ms,
     )
-    node = ToolNode(policy, proxy, args.out, token=args.token)
+    try:
+        pinned = dict(d.split("=", 1) for d in args.dataset)
+        datasets = DatasetStore(
+            {k: Path(v) for k, v in pinned.items()},
+            cache_dir=args.out / "datasets",
+            cache_bytes=parse_memory(args.dataset_cache) if args.dataset_cache != "0" else 0,
+        )
+    except (ValueError, DatasetError) as e:
+        raise SystemExit(f"--dataset: {e}") from None
+    node = ToolNode(policy, proxy, args.out, token=args.token, datasets=datasets)
     uvicorn.run(node.app(), host=args.host, port=args.port, log_level="warning")
 
 

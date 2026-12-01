@@ -5,9 +5,10 @@
 A harness asks for a session before it starts and gets back a *pair*: the tool node
 that will hold its sandbox and the inference worker that will hold its KV cache
 (design note §3.2). It releases the session when done, naming its sandbox, and the
-scheduler learns the workload's CPU demand from the sandbox's measured CPU use.
+scheduler learns the workload's CPU demand from the sandbox's classified tool steps (D1)
+and its GPU demand from the router's per-session token counts.
 
-    POST   /v1/sessions        {session, workload?, demand_cores?, timeout_s?}
+    POST   /v1/sessions        {session, workload?, demand_cores?, data?, timeout_s?}
                                -> {node, node_class, tool_node, worker, reason, ...}
                                blocks while the session waits for admission;
                                503 when timeout_s passes first, 409 for a duplicate
@@ -22,8 +23,14 @@ session that doesn't fit blocks only heavy sessions behind it, so light, mostly-
 inference sessions keep flowing to the GPUs while CPU-heavy ones wait for headroom: CPU
 oversubscription neither slows every tool on a node nor stalls the sessions that would
 keep the GPUs busy. Queues are re-examined when a session ends and after every poll of
-the tool nodes. Only the ``regal`` policy ever makes a session wait for CPU or for a
-worker slot; the baselines wait only when every node is at its sandbox cap.
+the tool nodes. The ``regal`` policies make a session wait for CPU, for decode capacity,
+or briefly for a node holding its data; ``central_fifo`` keeps every session in one FIFO
+queue and waits for a worker session slot or a node below its cores; the other
+baselines wait only when every node is at its sandbox cap.
+
+``data`` lists the datasets the session's tools read (D3b). After placing a session on a
+node without them, the scheduler counts them as on their way there, so the next
+session that needs them follows.
 """
 
 from __future__ import annotations
@@ -46,7 +53,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
-from regal.sched.cluster import Cluster
+from regal.sched.cluster import Cluster, Usage
 from regal.sched.policy import (
     POLICIES,
     DemandModel,
@@ -110,13 +117,16 @@ class Scheduler:
         self.demand = demand or DemandModel()
         self.log = log or DecisionLog(None)
         self.session_ttl_s = session_ttl_s
-        self.queues: dict[str, deque[_Waiter]] = {"heavy": deque(), "light": deque()}
+        names = ("all",) if getattr(policy, "single_queue", False) else ("heavy", "light")
+        self.queues: dict[str, deque[_Waiter]] = {n: deque() for n in names}
         self.active: dict[str, _Active] = {}
         self.admitted: Counter[str] = Counter()  # by reason
         self.timeouts = 0
         self.released = 0
 
     def _queue_of(self, req: SessionRequest) -> str:
+        if "all" in self.queues:
+            return "all"
         return "heavy" if req.heavy(self.policy.light_cores) else "light"
 
     def _queued(self, session: str) -> bool:
@@ -128,12 +138,15 @@ class Scheduler:
         workload: str | None = None,
         hint: float | None = None,
         timeout_s: float = 600.0,
+        data: list[str] | None = None,
     ) -> dict[str, Any]:
         if session in self.active or self._queued(session):
             raise Conflict(f"session {session!r} is already admitted or waiting")
-        req = SessionRequest(session, workload, self.demand.predict(workload, hint))
-        queue = self._queue_of(req)
         t0 = time.monotonic()
+        req = SessionRequest(
+            session, workload, self.demand.predict(workload, hint), list(data or []), t0
+        )
+        queue = self._queue_of(req)
         if not self.queues[queue]:  # FIFO: nobody of this type is waiting
             placement = self.policy.place(req, self.cluster)
             if placement is not None:
@@ -161,8 +174,13 @@ class Scheduler:
     ) -> dict[str, Any]:
         now = time.monotonic()
         p.node.sessions[req.session] = req.demand.cores
+        fetch = [d for d in req.data if not p.node.holds(d)]  # held or on its way
+        for d in fetch:
+            p.node.incoming.setdefault(d, now)
+        gpu = req.demand.gpu if req.demand.gpu is not None else 1.0
         if p.worker is not None:
             p.worker.sessions.add(req.session)
+            p.worker.gpu[req.session] = gpu
         self.active[req.session] = _Active(req, p, now)
         self.admitted[p.reason] += 1
         out = {
@@ -180,6 +198,9 @@ class Scheduler:
             "demand_cores": round(req.demand.cores, 3),
             "demand_intensity": req.demand.intensity,
             "demand_source": req.demand.source,
+            "demand_gpu": req.demand.gpu,
+            "data": req.data,
+            "data_fetch": fetch,
         }
         self.log.write({"event": "admit", **out,
                         "node_predicted_cores": round(p.node.predicted_cores, 3),
@@ -194,24 +215,42 @@ class Scheduler:
         p.node.sessions.pop(session, None)
         if p.worker is not None:
             p.worker.sessions.discard(session)
+            p.worker.gpu.pop(session, None)
         self.released += 1
         learned = None
         usage = await self.cluster.sandbox_usage(p.node, sandbox) if sandbox else None
+        llm = await self.cluster.router_usage(session)
+        gpu = self._gpu_demand(usage, llm, p)
         if usage is not None:
-            learned = self.demand.record(act.req.workload, *usage)
+            learned = self.demand.record(act.req.workload, usage.cpu_s, usage.active_s,
+                                         usage.tool_s, d1=usage.d1, gpu=gpu)  # fmt: skip
         self.log.write({"event": "release", "session": session, "node": p.node.name,
                         "workload": act.req.workload, "sandbox": sandbox,
                         "held_s": round(time.monotonic() - act.admitted, 3),
-                        "cpu_s": usage[0] if usage else None,
-                        "active_s": usage[1] if usage else None,
-                        "tool_s": usage[2] if usage else None,
+                        "cpu_s": usage.cpu_s if usage else None,
+                        "active_s": usage.active_s if usage else None,
+                        "tool_s": usage.tool_s if usage else None,
+                        "d1": usage.d1 if usage else None,
+                        "llm": llm, "gpu": gpu,
                         "learned_cores": learned})  # fmt: skip
         self.drain()
-        return {"session": session, "learned_cores": learned}
+        return {"session": session, "learned_cores": learned, "learned_gpu": gpu}
+
+    @staticmethod
+    def _gpu_demand(usage: Usage | None, llm: dict | None, p: Placement) -> float | None:
+        """Decode slots the session kept busy: its LLM calls' GPU seconds on an idle
+        worker over those plus its tool seconds (neither stretches with contention)."""
+        if not llm or p.worker is None:
+            return None
+        gpu_s = p.worker.gpu_seconds(llm)
+        tool_s = (usage.tool_s if usage else None) or 0.0
+        if usage is not None and usage.d1 and usage.d1.get("tool_s"):
+            tool_s = float(usage.d1["tool_s"])
+        return gpu_s / (gpu_s + tool_s) if gpu_s + tool_s > 0 else None
 
     def learn_live(self) -> None:
         """Estimate workloads that have no finished session from their running ones."""
-        usage: dict[str, list[tuple[float, float, float]]] = {}
+        usage: dict[str, list[tuple]] = {}
         for session, act in self.active.items():
             row = act.placement.node.live.get(session)
             if act.req.workload and row is not None:
@@ -263,6 +302,7 @@ class Scheduler:
                 p.node.sessions.pop(session, None)
                 if p.worker is not None:
                     p.worker.sessions.discard(session)
+                    p.worker.gpu.pop(session, None)
 
     async def run(self, interval_s: float = 1.0) -> None:
         while True:
@@ -321,10 +361,13 @@ class Scheduler:
                 hint = body.get("demand_cores")
                 hint = None if hint is None else float(hint)
                 timeout_s = float(body.get("timeout_s", 600))
+                data = body.get("data") or []
+                if not (isinstance(data, list) and all(isinstance(d, str) for d in data)):
+                    raise ValueError("data must be a list of dataset names")
             except (ValueError, KeyError, TypeError) as e:
                 return JSONResponse({"error": f"bad request: {e}"}, status_code=400)
             try:
-                out = await self.admit(session, body.get("workload"), hint, timeout_s)
+                out = await self.admit(session, body.get("workload"), hint, timeout_s, data)
             except Conflict as e:
                 return JSONResponse({"error": str(e)}, status_code=409)
             except TimeoutError:
@@ -374,13 +417,20 @@ def main() -> None:
                     help="light: tools use fewer cores than this while running")  # fmt: skip
     ap.add_argument("--prior-cores", type=float, default=1.0,
                     help="expected cores of a workload never seen and without a hint")  # fmt: skip
+    ap.add_argument("--gpu-overcommit", type=float, default=2.0,
+                    help="regal: expected decode slots allowed per worker slot")  # fmt: skip
+    ap.add_argument("--router", help="regal-router URL for per-session LLM usage "
+                    "(overrides the cluster file's)")  # fmt: skip
     ap.add_argument("--token", default=os.environ.get("REGAL_TOOL_NODE_TOKEN"),
                     help="bearer token for the tool nodes")  # fmt: skip
     args = ap.parse_args()
+    cluster = Cluster.from_file(args.cluster, args.token)
+    if args.router:
+        cluster.router = args.router.rstrip("/")
     sched = Scheduler(
-        Cluster.from_file(args.cluster, args.token),
-        build_policy(args.policy, args.overcommit, args.light_cores),
-        DemandModel(args.prior_cores),
+        cluster,
+        build_policy(args.policy, args.overcommit, args.light_cores, args.gpu_overcommit),
+        DemandModel(args.prior_cores, use_d1=args.policy != "regal_nod1"),
         DecisionLog(args.log),
     )
     uvicorn.run(sched.app(), host=args.host, port=args.port, log_level="warning")

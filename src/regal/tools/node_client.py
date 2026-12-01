@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import os
 import tarfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +59,40 @@ class ToolNodeClient:
         )
         self._check(resp, "upload files")
 
+    def has_dataset(self, name: str, wait_s: float = 1800) -> bool:
+        """Whether the node holds the dataset; waits while another client stages it."""
+        deadline = time.monotonic() + wait_s
+        while True:
+            resp = self.http.get(f"/v1/datasets/{name}")
+            if resp.status_code == 404:
+                return False
+            if resp.status_code != 202 or time.monotonic() > deadline:
+                self._check(resp, "dataset")
+                return resp.status_code == 200
+            time.sleep(0.2)
+
+    def ensure_dataset(
+        self, name: str, archive: str | Path, limit_bps: float | None = None
+    ) -> bool:
+        """Make the node hold the dataset; returns True if this call staged it."""
+        if self.has_dataset(name):
+            return False
+        return bool(self.stage_dataset(name, archive, limit_bps).get("staged"))
+
+    def stage_dataset(
+        self, name: str, archive: str | Path, limit_bps: float | None = None
+    ) -> dict[str, Any]:
+        """Stage a dataset on the node from a tar archive (streamed). Returns its info,
+        with ``staged`` false if the node already held it. ``limit_bps`` caps the upload
+        rate, to emulate a network link on a single host."""
+        resp = self.http.put(
+            f"/v1/datasets/{name}",
+            content=_read_chunks(Path(archive), limit_bps),
+            headers={"content-type": "application/x-tar"},
+            timeout=1800,
+        )
+        return self._check(resp, "stage dataset").json()
+
     def exec(self, sid: str, command: str, cwd: str | None = None, timeout: float = 300) -> dict:
         body = {"command": command, "timeout": timeout, **({"cwd": cwd} if cwd else {})}
         resp = self.http.post(f"/v1/sandboxes/{sid}/exec", json=body, timeout=timeout + 30)
@@ -77,3 +112,15 @@ class ToolNodeClient:
 
     def close(self) -> None:
         self.http.close()
+
+
+def _read_chunks(path: Path, limit_bps: float | None, chunk: int = 1 << 20):
+    t0, sent = time.monotonic(), 0
+    with path.open("rb") as f:
+        while data := f.read(chunk):
+            yield data
+            sent += len(data)
+            if limit_bps:
+                ahead = sent / limit_bps - (time.monotonic() - t0)
+                if ahead > 0:
+                    time.sleep(ahead)

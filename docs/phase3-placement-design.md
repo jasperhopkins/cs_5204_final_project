@@ -63,6 +63,7 @@ Prefill/decode disaggregation itself needs several GPUs with fast links; on one 
 1. **Remote sandboxes** (`regal-tool-node`): a harness can run its tool calls on another node. *Done, §6.*
 2. **Placement service** for D2 + D3b: session pairing at admission (§3.2), regime-aware sandbox placement (§3.3), per-node-class admission caps; compared with `least_load`/`round_robin` placement. *Done, §7.*
 3. **Capacity-aware, marginal-locality inference policy** with KV reservation for sessions in a tool call (§3.4), benchmarked against `session` and `cache_aware`.
+5. **Step 3 (§8):** D1 signals in the scheduler, data-aware placement, GPU-demand admission, `central_fifo` baseline. *Done; seed 0 measured.*
 4. **Workloads:** at least one tool-heavy and one I/O-heavy task beyond `toy_primes`; a second harness if time allows.
 
 ## 5. Open questions
@@ -269,3 +270,148 @@ uv run python scripts/place_summary.py traces/sweep --markdown
 - Cap workers by the *expected GPU demand* of their sessions instead of by session count. Learn decode tokens per session per workload, from the router's decision log or the LLM proxy's events, the same way CPU demand is learned.
 - Make overcommit adaptive, using measured busy cores and PSI.
 - These experiments use emulated nodes and a mock engine. Repeat the GPU-side result on real vLLM workers once a second GPU node is available.
+
+## 8. Step 3: classifier signals in placement, data locality, GPU demand, centralized baseline
+
+**Branch:** `placement-d1-data-gpu` (from `c11929e`) · **Status:** implemented, uncommitted.
+
+This step closes four gaps from the 2026-11-30 review: the scheduler did not use D1, D3b ignored data, GPU-side admission counted sessions, and the evaluation had no centralized baseline.
+
+### 8.1 D1 → D2: the scheduler now consumes the classifier
+
+Before this step, `regal-scheduler` learned CPU demand from raw cgroup counters and never read a D1 output. Now each sandbox's MCP proxy reports its calls to the tool node's own socket. The socket uses the node-agent protocol: `tool_start` carries approach A/C's prediction, and `tool_end` carries approach B's label. The tool node relays every message to the real node agent over one upstream connection per proxy, so the agent still drops a crashed proxy's calls (`src/regal/tools/d1.py`). The scheduler uses three D1 signals:
+
+| Signal | Where it comes from | How the scheduler uses it |
+|---|---|---|
+| Per-session steps by observed regime (work CPU s, step s), bandwidth class, disk/net bytes | Sandbox `d1` summary (approach B) | Demand learning: `cores` and `intensity` come from labelled work CPU, which excludes harness CPU (`podman exec`, MCP server), instead of the container's `cpu.stat`. It also learns `disk_bps` per workload. |
+| Live estimates for a new workload | The same summaries while sessions run | A live estimate needs 2 classified steps instead of 1 s of tool time. |
+| Predicted cores of tool calls in flight | `GET /v1/node` `inflight.expected_cores` (approach C's `est_cpu_ratio`) | A node fits only if *max*(measured busy, predicted in-flight) < its cores. A burst that has just started counts before it shows up in the 5 s measurement window. |
+
+`regal_nod1` is the ablation: cgroup counters only, and no in-flight predictions.
+
+### 8.2 D3b: data-aware placement
+
+- **Tool node** (`src/regal/tools/datasets.py`):
+  - Pinned datasets (`--dataset NAME=PATH`) and a staged-dataset cache (`--dataset-cache`, LRU; datasets a live sandbox has mounted are never evicted).
+  - `PUT /v1/datasets/{name}` takes a tar archive. Extraction uses `tarfile`'s `data` filter (no absolute paths, links out of the tree, or devices). Concurrent uploads of the same name are serialized, and `GET` answers 202 while one is in progress, so a second client waits instead of uploading again.
+  - Sandboxes mount their datasets read-only at `/data/<name>`.
+- **Scheduler:** a session names its datasets (`data: [...]`). For each node, the cost of the missing bytes is `bytes / link_bps` seconds. Among nodes that fit, the least to fetch wins, then headroom.
+  - If only non-holders fit but a holder exists, the session waits for the holder, but no longer than fetching would take: the ski-rental rule, at most 2× the better choice.
+  - After placing a session on a node that lacks the data, the scheduler counts the data as on its way there (`incoming`, until the node reports it or 120 s pass), so the next session that needs it follows.
+- **Harness:** `run_mswea --data NAME=ARCHIVE` stages the dataset if needed and mounts it.
+- **Ablation:** `regal_nodata`.
+
+### 8.3 D2: GPU-side admission by expected decode-slot demand
+
+- **Router:** `regal-router` keeps per-session usage (calls, prompt, cached and completion tokens, seconds in flight) at `GET /v1/sessions/{id}`.
+- **What is learned:** on release, the scheduler converts that usage to GPU seconds on an idle worker:
+
+  ```
+  GPU s = completion × TPOT + uncached prompt × prefill time per token
+  ```
+
+  It learns `gpu = GPU s / (GPU s + tool s)` per workload: the fraction of a decode slot the session keeps busy. Like `intensity`, this does not stretch when the GPUs are slow.
+- **Admission rule:** a worker admits while Σ`gpu` over its sessions ≤ `worker_slots` × `--gpu-overcommit` (default 2). An optional `worker_kv_sessions` is a hard cap from KV memory.
+- **Cold start:** a workload never seen counts as a full slot. So with 4 slots and overcommit 2, cold behaviour equals the old cap of 8 sessions.
+- **Ablation:** `regal_sesscap`, the old session-count cap.
+
+### 8.4 Centralized baseline
+
+The proposal's evaluation compares against "locality-blind and centralized baselines", and the second was missing. `central_fifo` is a single global FIFO queue with one dispatcher that has a global view of load, but no regime, demand or locality signals:
+
+- The head of the queue is admitted when some worker has a session slot (the same cap as `regal_sesscap`) and some node's measured busy cores are below its cores.
+- It goes to the least busy node and the worker with the fewest sessions.
+
+Because it has admission control, it separates what *admission* buys from what REGAL's per-type queues and regime-aware placement buy. This reading of "centralized" is an assumption; if the proposal meant something else (e.g. one node running everything), it is a different baseline.
+
+### 8.5 Benchmark changes
+
+`scripts/place_bench.py`:
+
+- LLM calls go through a `regal-router` (pinned to the scheduler's worker) so GPU demand can be learned, and tool nodes share an approach-C profile.
+- A `scan` session type reads one of `--datasets` datasets: dataset *i* is pinned on node *i* mod 4. A scan session placed elsewhere stages its dataset first, and that time counts in its latency.
+- Uploads are paced at `--link-gbps`, because loopback (~330 MB/s measured) is faster than a LAN.
+- Datasets are random bytes, since the laptop's btrfs compresses.
+- The report adds scan latency, staging counts and time, and learned GPU demand. `place_summary.py` reads both old and new summaries.
+
+### 8.6 Verification
+
+- **Tests:** 138 pass and `ruff` is clean. New tests cover:
+  - D1-based learning vs the ablation
+  - early live estimates
+  - in-flight predictions blocking a node
+  - decode-slot admission vs the session cap, and GPU demand learned from the router
+  - data-local placement, the ski-rental wait, and following data on its way
+  - `central_fifo`'s single queue with head-of-line blocking
+  - the D1 tracker, including relaying to the node agent
+  - the dataset store (staging, LRU eviction of unmounted datasets, bad archives, relative cache dirs)
+  - router per-session usage
+  - a Podman integration test that mounts a pinned and a staged dataset read-only and reads back the sandbox's D1 summary
+- **Mock deployment with `--scheduler`:** all checks pass. The node agent still counts every tool call through the tool node's relay.
+
+### 8.7 Results (seed 0 only; 40 sessions per policy, same arrival schedule)
+
+Raw runs are in `traces/sweep-d123/` (gitignored). With one seed, differences under ~10% are within noise; earlier sweeps (§7.5) varied by up to 20% across seeds. LLM calls now pass through the router, so these numbers are not directly comparable with §7.5. Every policy completed 40/40 sessions in all three regimes, and every service stopped cleanly. To reproduce, run with `SEEDS="0 1 2"`:
+
+```bash
+CPU="--mix build=0.5,debug=0.25,chat=0.25 --token-scale 0.5 --max-num-seqs 8 --burst-s 2.0 --overcommit 1.5"
+DATA="--mix build=0.3,debug=0.15,chat=0.15,scan=0.4 --datasets 4 --dataset-mb 300 --dataset-cache-mb 400 --link-gbps 1 --overcommit 1.5"
+uv run python scripts/place_bench.py --sessions 40 --rate 0.8 --seed $s --policies round_robin,least_load,central_fifo,regal_sesscap,regal --out traces/sweep-d123/gpu08-s$s
+uv run python scripts/place_bench.py --sessions 40 --rate 0.9 --seed $s $CPU --policies least_load,central_fifo,regal_sesscap,regal_nod1,regal --out traces/sweep-d123/cpu09-s$s
+uv run python scripts/place_bench.py --sessions 40 --rate 0.8 --seed $s $DATA --policies least_load,central_fifo,regal_nodata,regal --out traces/sweep-d123/data08-s$s
+```
+
+**Inference-bound** (`gpu08`):
+
+| Policy | Session P50 | Session P90 | Build P90 | Queue P90 | LLM P50 | Sessions/min |
+|---|---|---|---|---|---|---|
+| round_robin | 104.0 | 140.8 | 123.5 | 0 | 11.8 | 13.1 |
+| least_load | 110.4 | 130.2 | 115.2 | 0 | 12.8 | 13.7 |
+| central_fifo | 87.8 | **118.1** | 98.0 | 63.7 | 5.9 | 13.8 |
+| regal_sesscap | **76.7** | 121.3 | **76.7** | 60.5 | **5.6** | 13.7 |
+| regal | 84.4 | 124.6 | 93.9 | 55.3 | 7.2 | 13.5 |
+
+**CPU-overloaded** (`cpu09`):
+
+| Policy | Session P50 | Session P90 | Build P90 | Debug P90 | Burst P90 | Queue P90 | Sessions/min |
+|---|---|---|---|---|---|---|---|
+| least_load | 21.7 | 37.8 | 30.9 | 23.3 | 6.47 | 0 | 32.5 |
+| central_fifo | 26.3 | 34.6 | 33.8 | 30.0 | 5.61 | 10.0 | 30.1 |
+| regal_sesscap | 21.8 | 34.7 | **21.8** | 33.8 | **4.23** | 13.1 | 29.8 |
+| regal_nod1 | 21.8 | 34.4 | 23.1 | 20.7 | 5.40 | 0 | 32.0 |
+| regal | 21.7 | **34.3** | 24.8 | 20.8 | 5.39 | 0 | **32.7** |
+
+**Data-heavy** (`data08`: 40% `scan` sessions over 4 × 300 MB datasets, one pinned per node, 400 MB staging cache per node, 1 Gb/s):
+
+| Policy | Session P50 | Session P90 | Scan P50 / P90 | Scans with data local | Staged | Staging s total | Build P90 | Sessions/min |
+|---|---|---|---|---|---|---|---|---|
+| least_load | 75.3 | 92.6 | 74.0 / 83.0 | 10/18 | 8 | 21.8 | 75.7 | 17.7 |
+| central_fifo | 64.4 | **89.0** | 46.9 / 83.2 | 8/18 | 9 | 27.0 | 69.1 | 17.4 |
+| regal_nodata | 52.5 | 91.2 | 50.3 / 73.8 | 14/18 | 4 | 11.1 | **48.0** | 17.5 |
+| regal | **50.9** | 89.9 | 49.2 / 76.6 | **18/18** | **0** | **0.0** | 50.5 | 17.7 |
+
+### 8.8 What the results say
+
+1. **Admission is still the largest single win, and REGAL adds to it.**
+   - Inference-bound: the centralized FIFO alone halves LLM latency against the load-only baselines (P50 −20% to −16%).
+   - Per-type queues plus regime-aware placement (`regal_sesscap`) cut a further 13% off P50 and 22% off build P90 against `central_fifo`.
+   - Data-heavy: `regal` beats `central_fifo` by 21% at P50.
+   - So most of what `central_fifo` buys is admission. REGAL's extra gain comes from separating request types and keeping CPU-heavy sessions off GPU nodes.
+2. **GPU-demand admission fixes the CPU-overloaded case, as predicted, and costs some of the inference-bound case.**
+   - Learned slot demand separates the workloads clearly: chat 0.91–0.96, debug 0.53–0.74, build 0.10–0.39 (lower when tools run longer).
+   - CPU-overloaded: the session cap had been the binding limit (§7.6). Removing it took the queue P90 from 13.1 s to 0 and throughput from 29.8 to 32.7 sessions/min (the best of all policies), and halved P90 for the debug sessions that had been stuck (33.8 → 20.8 s). The cost is tool contention: burst P90 rose from 4.2 to 5.4 s, still below `least_load`'s 6.5 s.
+   - Inference-bound: `--gpu-overcommit 2` admits up to 8 slots' worth of demand per worker. Eight sessions under the old cap averaged only about 5.6 slots, so the new cap is looser and LLM P50 rose from 5.6 to 7.2 s.
+   - The overcommit should track how saturated the GPU actually is: adaptive, from vLLM's `num_requests_waiting`, which the router already scrapes. A fixed value of about 1.4 would match the old cap's effective budget. This is the next D2 step.
+3. **Data-aware placement removes staging entirely, but the latency gain is small on this workload.**
+   - `regal` placed all 18 scan sessions next to their data, with zero uploads. The baselines staged 8–9 datasets (22–27 s of transfer).
+   - `regal_nodata` staged 4, because the cache spreads copies over time.
+   - Scan latency improved only slightly (P50 49 vs 50 s, P90 77 vs 74 s), because staging costs about 2.7 s against sessions of about 50 s that are dominated by queueing and the LLM.
+   - The benefit grows with dataset size relative to the link, and with cache pressure. A 300 MB dataset at 1 Gb/s is small, and repository-scale or model-weight datasets are not.
+   - Avoided transfer (bytes and seconds) is the robust metric to report for D3b, like redundant prefill for D3a.
+4. **The D1 signals made no measurable difference on this benchmark.**
+   - `regal` and `regal_nod1` match within noise on every metric (CPU-overloaded P90 34.3 vs 34.4 s, burst P90 5.39 vs 5.40 s).
+   - Why: the benchmark's tool steps are long, steady CPU bursts. The 5 s measurement window catches them about as fast as the predictions do. Approach B's work CPU differs little from the container's own CPU here, since harness CPU is about 60 ms per call against multi-second bursts.
+   - D1 should matter where steps are short and bursty, or where harness CPU is a large share (many short `ls`/`cat` steps). The benchmark does not exercise that yet.
+   - For the report: D1 now *feeds* D2, but on this testbed its value is the labels themselves (per-workload regime and I/O mix), not better placement decisions. That stays the case until a workload shows otherwise.
+
+**Next:** seeds 1–2 for all three regimes; adaptive GPU overcommit; a short-step, harness-heavy workload to test whether D1's in-flight predictions earn their place; larger datasets (or a slower link) to size the data-locality effect.
