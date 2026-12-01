@@ -16,6 +16,10 @@ With ``--scheduler URL`` each session first asks ``regal-scheduler`` for a place
 the tool node for its sandbox and the inference worker for its LLM calls (sent as the
 ``x-regal-pin`` header, which ``regal-router`` honours). The session is released when
 it ends, naming its sandbox, so the scheduler learns ``--workload``'s CPU demand.
+
+``--data NAME[=ARCHIVE]`` (repeatable) mounts a dataset at ``/data/NAME`` in a tool-node
+sandbox. The scheduler is told the session reads it and places it near the data; if the
+chosen node doesn't hold it, the runner stages it there from ARCHIVE (a tar file).
 """
 
 from __future__ import annotations
@@ -42,10 +46,17 @@ def use_text_actions(mode: str, model_name: str) -> bool:
     return "coder" in model_name.lower()
 
 
-def admit(scheduler: str, session: str, workload: str | None) -> dict:
+def admit(
+    scheduler: str, session: str, workload: str | None, data: list[str] | None = None
+) -> dict:
     resp = httpx.post(
         f"{scheduler.rstrip('/')}/v1/sessions",
-        json={"session": session, "workload": workload, "timeout_s": 3600},
+        json={
+            "session": session,
+            "workload": workload,
+            "timeout_s": 3600,
+            **({"data": data} if data else {}),
+        },  # fmt: skip
         timeout=3700,
     )
     if resp.status_code != 200:
@@ -67,7 +78,8 @@ def release(scheduler: str, session: str, sandbox: str | None) -> None:
 def run_one(args: argparse.Namespace, session: str, task: str, model_name: str) -> dict:
     out = args.out / session
     out.mkdir(parents=True, exist_ok=True)
-    placement = admit(args.scheduler, session, args.workload) if args.scheduler else None
+    data = list(args.datasets)
+    placement = admit(args.scheduler, session, args.workload, data) if args.scheduler else None
     try:
         return _run_placed(args, session, task, model_name, out, placement)
     finally:
@@ -122,6 +134,8 @@ def _run_placed(
         cpus=4,
         memory="4g",
         network=args.network,
+        datasets=list(args.datasets),
+        dataset_archives={k: v for k, v in args.datasets.items() if v},
         proxy_args=[
             *(["--profile", str(args.profile)] if args.profile else []),
             *(["--bus", str(args.bus)] if args.bus else []),
@@ -219,7 +233,13 @@ def main() -> None:
         "--scheduler", help="ask this regal-scheduler where to run each session (base URL)"
     )
     ap.add_argument("--workload", help="workload label the scheduler learns CPU demand for")
+    ap.add_argument("--data", action="append", default=[], metavar="NAME[=ARCHIVE]",
+                    help="mount dataset NAME at /data/NAME (tool node); stage it from the "
+                    "tar ARCHIVE if the node lacks it (repeatable)")  # fmt: skip
     args = ap.parse_args()
+    args.datasets = {n: (a or None) for n, _, a in (d.partition("=") for d in args.data)}
+    if args.datasets and not (args.tool_node or args.scheduler):
+        ap.error("--data needs --tool-node or --scheduler")
     if args.scheduler and args.tool_node:
         ap.error("--scheduler picks the tool node; don't pass --tool-node too")
     if (args.tool_node or args.scheduler) and (args.profile or args.bus or args.node_agent):

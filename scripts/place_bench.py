@@ -2,7 +2,8 @@ r"""Placement benchmark: every scheduler policy on the same open-loop agent work
 on a small cluster emulated on this host with real CPU contention.
 
     uv run python scripts/place_bench.py [--sessions 40 --rate 0.8 --seed 0]
-                                         [--policies round_robin,least_load,regal_noadmit,regal]
+        [--policies round_robin,least_load,central_fifo,regal_noadmit,regal]
+        [--mix build=0.3,debug=0.2,chat=0.2,scan=0.3 --datasets 4 --dataset-mb 300]
 
 Emulated cluster (default; needs >= 24 CPUs): four 4-core "nodes" on disjoint CPU sets.
 
@@ -19,15 +20,28 @@ simulated (sleep); host CPU work is real.
 
 Workload: sessions arrive as a Poisson process. Each session asks ``regal-scheduler``
 for a placement, creates its sandbox on the chosen tool node, and alternates LLM calls
-(to the chosen worker, so the pairing is honoured) with tool calls over MCP. Types:
+with tool calls over MCP. LLM calls go through a ``regal-router`` in front of both
+workers with the scheduler's worker as ``x-regal-pin``, so the pairing is honoured and
+the router counts each session's tokens (the scheduler learns GPU demand from them).
+Types:
 
     build   tool-heavy:   CPU bursts of 4 processes x ``--burst-s`` CPU seconds, short replies
     debug   mixed:        single-process CPU steps, medium replies
     chat    inference-heavy: trivial tools, long replies
+    scan    data-heavy:   reads one of ``--datasets`` datasets (``--dataset-mb`` MB each) at
+                          /data/<name>, plus a CPU step; medium replies. Off unless --mix
+                          gives it a weight.
 
-No session tells the scheduler its demand: it learns each type's demand from released
-sandboxes (a workload never seen counts as ``--prior-cores``). Report:
-``traces/place-bench-<time>/report.txt``.
+Dataset i lives on node i mod 4 (``regal-tool-node --dataset``). A scan session placed
+on a node without its dataset first stages it there (a tar upload, ``--dataset-cache-mb``
+of staged data kept per node, LRU), which is counted in its latency. Uploads are paced at
+``--link-gbps`` to emulate the network between nodes (loopback is far faster), which is
+also the bandwidth the scheduler's cost model assumes.
+
+Each tool node's MCP proxies share an approach-C profile, so in-flight calls carry
+predicted cores (D1). No session tells the scheduler its demand: it learns each type's
+demand from released sandboxes (a workload never seen counts as ``--prior-cores``).
+Report: ``traces/place-bench-<time>/report.txt``.
 """
 
 from __future__ import annotations
@@ -36,11 +50,13 @@ import argparse
 import json
 import os
 import random
+import shutil
 import signal
 import socket
 import statistics
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 from collections import Counter, defaultdict
@@ -79,8 +95,9 @@ class SessionType:
     name: str
     steps: int
     max_tokens: int
-    tools: list[str]  # cycled over the steps
+    tools: list[str]  # cycled over the steps; {data} is the session's dataset
     weight: float
+    data: bool = False  # reads a dataset
 
 
 def session_types(burst_s: float, mix: dict[str, float], token_scale: float) -> list[SessionType]:
@@ -107,6 +124,14 @@ def _base_types(burst_s: float) -> list[SessionType]:
         ),  # fmt: skip
         SessionType("debug", 8, 120, [BURN.format(s=0.6, n=1), "ls /usr/lib"], 0.30),
         SessionType("chat", 8, 300, ["ls /", "echo ok"], 0.35),
+        SessionType(
+            "scan",
+            8,
+            120,
+            ["cat /data/{data}/* | sha256sum", BURN.format(s=0.6, n=1), "ls -la /data/{data}"],
+            0.0,
+            data=True,
+        ),
     ]
 
 
@@ -123,6 +148,9 @@ class SessionResult:
     queued_ms: float = 0.0
     demand: float = 0.0
     demand_source: str = ""
+    dataset: str | None = None
+    staged: bool = False  # this session uploaded its dataset
+    stage_ms: float = 0.0  # time getting the dataset onto the node (upload or waiting)
     llm_ms: list[float] = field(default_factory=list)
     tool_ms: list[tuple[str, float]] = field(default_factory=list)
     error: str | None = None
@@ -204,14 +232,23 @@ class LoadWatch:
 
 
 def run_session(
-    r: SessionResult, st: SessionType, sched: str, t0: float, image: str, model: str
+    r: SessionResult,
+    st: SessionType,
+    sched: str,
+    router: str,
+    t0: float,
+    image: str,
+    model: str,
+    archives: Path,
+    link_bps: float | None = None,
 ) -> None:
     time.sleep(max(0.0, t0 + r.arrival - time.monotonic()))
     sandbox = None
     try:
-        resp = httpx.post(f"{sched}/v1/sessions",
-                          json={"session": r.session, "workload": st.name, "timeout_s": 1800},
-                          timeout=1900)  # fmt: skip
+        body = {"session": r.session, "workload": st.name, "timeout_s": 1800}
+        if r.dataset:
+            body["data"] = [r.dataset]
+        resp = httpx.post(f"{sched}/v1/sessions", json=body, timeout=1900)
         resp.raise_for_status()
         p = resp.json()
         r.admitted = time.monotonic() - t0
@@ -223,12 +260,19 @@ def run_session(
         )
         node = ToolNodeClient(p["tool_node"])
         try:
-            sandbox = node.create(r.session, image=image, cpus=4, memory="1g")["id"]
+            if r.dataset:
+                a = time.monotonic()
+                r.staged = node.ensure_dataset(r.dataset, archives / f"{r.dataset}.tar",
+                                               limit_bps=link_bps)  # fmt: skip
+                r.stage_ms = (time.monotonic() - a) * 1000
+            sandbox = node.create(r.session, image=image, cpus=4, memory="1g",
+                                  datasets=[r.dataset] if r.dataset else None)["id"]  # fmt: skip
             mcp = McpHttpClient(node.mcp_url(sandbox))
             mcp.initialize()
             msgs = [{"role": "system", "content": SYSTEM},
                     {"role": "user", "content": f"Task {r.session}: fix the build."}]  # fmt: skip
-            with httpx.Client(base_url=p["worker"], timeout=600) as llm:
+            headers = {"x-regal-session": r.session, "x-regal-pin": p["worker"]}
+            with httpx.Client(base_url=router, timeout=600, headers=headers) as llm:
                 for i in range(st.steps):
                     a = time.monotonic()
                     out = llm.post("/v1/chat/completions", json={
@@ -237,7 +281,7 @@ def run_session(
                     out.raise_for_status()
                     r.llm_ms.append((time.monotonic() - a) * 1000)
                     reply = out.json()["choices"][0]["message"]["content"][:200]
-                    cmd = st.tools[i % len(st.tools)]
+                    cmd = st.tools[i % len(st.tools)].replace("{data}", r.dataset or "")
                     a = time.monotonic()
                     res = mcp.call_tool("bash", {"command": cmd, "cwd": "/", "timeout": 600},
                                         timeout=700)  # fmt: skip
@@ -271,6 +315,24 @@ def run_session(
                 pass
 
 
+KINDS = ("build", "debug", "chat", "scan")
+
+
+def make_datasets(root: Path, n: int, mb: int) -> None:
+    """``n`` datasets of incompressible data (the laptop's btrfs compresses), each as a
+    directory (pinned on its node) and a tar archive (staged on others)."""
+    for i in range(n):
+        d = root / f"ds{i}"
+        d.mkdir(parents=True, exist_ok=True)
+        for j in range(4):
+            with (d / f"part{j}.bin").open("wb") as f:
+                for _ in range(mb // 4):
+                    f.write(os.urandom(1 << 20))
+        with tarfile.open(root / f"ds{i}.tar", "w") as tar:
+            for f in sorted(d.iterdir()):
+                tar.add(f, arcname=f.name)
+
+
 def _procs(cmd: str) -> int:
     return int(cmd.split("m.Pool(")[1].split(")")[0])
 
@@ -287,15 +349,30 @@ def run_policy(policy: str, args, out: Path, schedule, types: dict[str, SessionT
     pdir.mkdir(parents=True, exist_ok=True)
     py = sys.executable
     services: list[Service] = []
-    cluster = {"worker_max_sessions": args.worker_max_sessions, "nodes": []}
+    rport = free_port()
+    router = f"http://127.0.0.1:{rport}"
+    cluster = {
+        "worker_max_sessions": args.worker_max_sessions,
+        "worker_slots": args.max_num_seqs,
+        "worker_kv_sessions": args.kv_sessions,
+        "worker_tpot_ms": args.tpot_ms,
+        "worker_prefill_ms_per_1k": args.prefill_ms_per_1k,
+        "router": router,
+        "link_bps": args.link_gbps * 125e6,
+        "nodes": [],
+    }
     tool_nodes, workers = {}, {}
+    datasets = out / "datasets"
     try:
-        for name, cls, cpus, has_worker in NODES:
+        for idx, (name, cls, cpus, has_worker) in enumerate(NODES):
             tport = free_port()
+            pinned = [a for i in range(args.datasets) if i % len(NODES) == idx
+                      for a in ("--dataset", f"ds{i}={datasets / f'ds{i}'}")]  # fmt: skip
             services.append(Service(f"tool-{name}", [
                 py, "-m", "regal.tools.node", "--port", str(tport), "--node-id", name,
                 "--out", str(pdir / f"tool-{name}"), "--cpuset", cpus, "--max-sandboxes", "24",
-                "--interval-ms", "50",
+                "--interval-ms", "50", "--profile", str(pdir / "profile.jsonl"),
+                "--dataset-cache", f"{args.dataset_cache_mb}m", *pinned,
             ], pdir, CONTROL_CPUS))  # fmt: skip
             tool_nodes[name] = f"http://127.0.0.1:{tport}"
             node = {"name": name, "class": cls, "tool_node": tool_nodes[name]}
@@ -305,6 +382,7 @@ def run_policy(policy: str, args, out: Path, schedule, types: dict[str, SessionT
                     py, "-m", "regal.harness.mock_llm", "--script", str(out / "script.json"),
                     "--port", str(wport), "--host-cpu-ms", str(args.host_cpu_ms),
                     "--tpot-ms", str(args.tpot_ms), "--max-num-seqs", str(args.max_num_seqs),
+                    "--prefill-ms-per-1k", str(args.prefill_ms_per_1k),
                     "--cache-tokens", "33000", "--cpuset", cpus,
                 ], pdir, cpus))  # fmt: skip
                 workers[name] = f"http://127.0.0.1:{wport}"
@@ -314,24 +392,31 @@ def run_policy(policy: str, args, out: Path, schedule, types: dict[str, SessionT
             wait_http(f"{url}/healthz", f"tool node {name}")
         for name, url in workers.items():
             wait_http(f"{url}/v1/models", f"worker {name}")
+        services.append(Service("router", [
+            py, "-m", "regal.router.gateway", "--port", str(rport), "--policy", "session",
+            *(a for u in workers.values() for a in ("--worker", u)),
+            "--log", str(pdir / "router.jsonl"),
+        ], pdir, CONTROL_CPUS))  # fmt: skip
+        wait_http(f"{router}/readyz", "router")
         (pdir / "cluster.json").write_text(json.dumps(cluster, indent=2))
         sport = free_port()
         services.append(Service("scheduler", [
             py, "-m", "regal.sched.service", "--cluster", str(pdir / "cluster.json"),
             "--policy", policy, "--port", str(sport), "--log", str(pdir / "sched.jsonl"),
             "--prior-cores", str(args.prior_cores), "--overcommit", str(args.overcommit),
-            "--light-cores", str(args.light_cores),
+            "--light-cores", str(args.light_cores), "--gpu-overcommit", str(args.gpu_overcommit),
         ], pdir, CONTROL_CPUS))  # fmt: skip
         sched = f"http://127.0.0.1:{sport}"
         wait_http(f"{sched}/healthz", "scheduler")
         time.sleep(2)  # a couple of tool-node polls
 
         before = {n: httpx.get(f"{u}/metrics").text for n, u in workers.items()}
-        results = [SessionResult(s, k, a) for s, k, a in schedule]
+        results = [SessionResult(s, k, a, dataset=d) for s, k, a, d in schedule]
         watch = LoadWatch(tool_nodes)
         t0 = time.monotonic()
         threads = [threading.Thread(target=run_session, daemon=True,
-                                    args=(r, types[r.kind], sched, t0, args.image, "mock/bench"))
+                                    args=(r, types[r.kind], sched, router, t0, args.image,
+                                          "mock/bench", datasets, args.link_gbps * 125e6))
                    for r in results]  # fmt: skip
         for t in threads:
             t.start()
@@ -377,14 +462,18 @@ def summarize(run: dict) -> dict:
 
     llm = [x / 1000 for r in ok for x in r.llm_ms]
     burst = [ms / 1000 for r in ok for k, ms in r.tool_ms if k == "burn4"]
+    scans = [r for r in ok if r.dataset]
     return {
         "policy": run["policy"],
         "ok": len(ok),
         "n": len(run["results"]),
         "sess_p50": pct(lat(), 0.5),
         "sess_p90": pct(lat(), 0.9),
-        **{f"{k}_p50": pct(lat(k), 0.5) for k in ("build", "debug", "chat")},
-        **{f"{k}_p90": pct(lat(k), 0.9) for k in ("build", "debug", "chat")},
+        **{f"{k}_p50": pct(lat(k), 0.5) for k in KINDS},
+        **{f"{k}_p90": pct(lat(k), 0.9) for k in KINDS},
+        "stage_n": sum(r.staged for r in scans),
+        "stage_s": sum(r.stage_ms for r in scans) / 1000,
+        "data_local": (sum(r.stage_ms < 50 for r in scans) / len(scans)) if scans else None,
         "queue_p90": pct([r.queued_ms / 1000 for r in ok], 0.9),
         "throughput_per_min": 60 * len(ok) / run["makespan"],
         "llm_p50": pct(llm, 0.5),
@@ -395,9 +484,7 @@ def summarize(run: dict) -> dict:
         "stretch_max": max(run["stretch"].values()),
         "node_busy_mean": {n: m for n, (m, _) in run["node_busy"].items()},
         "node_busy_max": {n: x for n, (_, x) in run["node_busy"].items()},
-        "placed": {
-            k: dict(Counter(r.node for r in ok if r.kind == k)) for k in ("build", "debug", "chat")
-        },
+        "placed": {k: dict(Counter(r.node for r in ok if r.kind == k)) for k in KINDS},
         "learned": run["learned"],
     }
 
@@ -410,7 +497,9 @@ def report(runs: list[dict], args, n: int) -> str:
         f"{args.worker_max_sessions} sessions, {args.max_num_seqs} decode slots; "
         f"engine host {args.host_cpu_ms} ms + GPU {args.tpot_ms} ms per step; "
         f"mix {args.mix}, token scale {args.token_scale}, burst {args.burst_s} CPU s x 4; "
-        f"light < {args.light_cores} cores, overcommit {args.overcommit}",
+        f"light < {args.light_cores} cores, overcommit {args.overcommit}, GPU overcommit "
+        f"{args.gpu_overcommit}; {args.datasets} datasets x {args.dataset_mb} MB, "
+        f"cache {args.dataset_cache_mb} MB/node, link {args.link_gbps} Gb/s",
         "",
         f"{'policy':14} {'ok':>5} {'sess P50':>9} {'sess P90':>9} {'queue P90':>9} "
         f"{'thru/min':>8} {'LLM P50':>8} {'LLM P90':>8} {'burst P50':>9} {'burst P90':>9} "
@@ -434,17 +523,34 @@ def report(runs: list[dict], args, n: int) -> str:
     lines += ["", "Session latency P50 / P90 by type (s), and where each type was placed:"]
     for run in runs:
         parts = []
-        for kind in ("build", "debug", "chat"):
+        for kind in KINDS:
             rs = [r for r in run["results"] if r.kind == kind and r.error is None]
+            if not rs:
+                continue
             s = [r.done - r.arrival for r in rs]
             where = Counter(r.node for r in rs)
             parts.append(f"{kind} {pct(s, .5):5.1f}/{pct(s, .9):5.1f} "
                          f"[{' '.join(f'{k}:{v}' for k, v in sorted(where.items()))}]")  # fmt: skip
         lines.append(f"  {run['policy']:14} " + " | ".join(parts))
-    lines += ["", "Node CPU busy (cores, mean / max of 1 s samples) and learned demand:"]
+    scans = any(r.dataset for run in runs for r in run["results"])
+    if scans:
+        lines += ["", "Scan sessions: data on the node at placement (no staging or wait), "
+                  "sessions that staged, staging time P50 / P90 / total (s):"]  # fmt: skip
+        for run in runs:
+            rs = [r for r in run["results"] if r.dataset and r.error is None]
+            st = [r.stage_ms / 1000 for r in rs]
+            local = sum(r.stage_ms < 50 for r in rs)
+            lines.append(f"  {run['policy']:14} local {local}/{len(rs)}  staged "
+                         f"{sum(r.staged for r in rs)}  stage {pct(st, .5):.2f} / "
+                         f"{pct(st, .9):.2f} / {sum(st):.1f}")  # fmt: skip
+    lines += ["", "Node CPU busy (cores, mean / max of 1 s samples) and learned demand "
+              "(cores; gpu = decode slots):"]  # fmt: skip
     for run in runs:
         nb = " ".join(f"{n} {m:.1f}/{x:.1f}" for n, (m, x) in sorted(run["node_busy"].items()))
-        learned = " ".join(f"{w}={v['cores']}" for w, v in sorted(run["learned"].items()))
+        learned = " ".join(
+            f"{w}={v['cores']}" + (f"/gpu {v['gpu']}" if v.get("gpu") is not None else "")
+            for w, v in sorted(run["learned"].items())
+        )
         lines.append(f"  {run['policy']:14} {nb}   learned: {learned or '-'}")
     errors = [
         (run["policy"], r.session, r.error) for run in runs for r in run["results"] if r.error
@@ -460,15 +566,21 @@ def report(runs: list[dict], args, n: int) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--policies", default="round_robin,least_load,regal_noadmit,regal")
+    ap.add_argument("--policies", default="round_robin,least_load,central_fifo,regal_noadmit,regal")
     ap.add_argument("--sessions", type=int, default=40)
     ap.add_argument("--rate", type=float, default=0.8, help="session arrivals per second")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--burst-s", type=float, default=1.0, help="CPU s per process per build burst")
     ap.add_argument("--host-cpu-ms", type=float, default=4.0)
     ap.add_argument("--tpot-ms", type=float, default=12.0)
+    ap.add_argument("--prefill-ms-per-1k", type=float, default=40.0)
     ap.add_argument("--max-num-seqs", type=int, default=4)
-    ap.add_argument("--worker-max-sessions", type=int, default=8)
+    ap.add_argument("--worker-max-sessions", type=int, default=8,
+                    help="session cap (central_fifo, regal_sesscap)")  # fmt: skip
+    ap.add_argument("--kv-sessions", type=int, default=0,
+                    help="regal: hard session cap per worker from KV memory (0: none)")  # fmt: skip
+    ap.add_argument("--gpu-overcommit", type=float, default=2.0,
+                    help="regal: expected decode slots admitted per slot")  # fmt: skip
     ap.add_argument("--reserve-cores", type=float, default=1.0)
     ap.add_argument("--prior-cores", type=float, default=1.0)
     ap.add_argument("--overcommit", type=float, default=1.0)
@@ -478,6 +590,14 @@ def main() -> None:
                     help="session type weights")  # fmt: skip
     ap.add_argument("--token-scale", type=float, default=1.0,
                     help="scale every type's reply length (GPU load)")  # fmt: skip
+    ap.add_argument("--datasets", type=int, default=4, help="scan datasets (ds0, ds1, ...)")
+    ap.add_argument("--dataset-mb", type=int, default=300)
+    ap.add_argument("--dataset-cache-mb", type=int, default=400,
+                    help="staged datasets each tool node keeps")  # fmt: skip
+    ap.add_argument("--link-gbps", type=float, default=1.0,
+                    help="bandwidth the scheduler assumes for fetching a dataset")  # fmt: skip
+    ap.add_argument("--keep-datasets", action="store_true",
+                    help="keep the generated datasets in the output directory")  # fmt: skip
     ap.add_argument("--image", default="docker.io/library/python:3.12-slim")
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
@@ -494,18 +614,26 @@ def main() -> None:
     mix = {k: float(v) for k, v in (kv.split("=") for kv in args.mix.split(","))}
     types = {t.name: t for t in session_types(args.burst_s, mix, args.token_scale)}
     rng = random.Random(args.seed)
+    data_rng = random.Random(f"data-{args.seed}")  # keeps the old schedules without scans
     t, schedule = 0.0, []
     for i in range(args.sessions):
         t += rng.expovariate(args.rate)
         kind = rng.choices(list(types), weights=[x.weight for x in types.values()])[0]
-        schedule.append((f"{kind}-{i:03d}", kind, round(t, 3)))
+        ds = f"ds{data_rng.randrange(args.datasets)}" if types[kind].data else None
+        schedule.append((f"{kind}-{i:03d}", kind, round(t, 3), ds))
     (out / "schedule.json").write_text(json.dumps(schedule, indent=1))
+    if args.datasets and any(d for *_, d in schedule):
+        make_datasets(out / "datasets", args.datasets, args.dataset_mb)
+    else:
+        args.datasets = 0  # no scan sessions: no datasets to pin
 
     runs = []
     for policy in args.policies.split(","):
         print(f"[bench] {policy} ...", flush=True)
         runs.append(run_policy(policy, args, out, schedule, types))
         print(report(runs[-1:], args, len(schedule)).splitlines()[3], flush=True)
+    if not args.keep_datasets:
+        shutil.rmtree(out / "datasets", ignore_errors=True)
     text = report(runs, args, len(schedule))
     (out / "report.txt").write_text(text)
     (out / "summary.json").write_text(

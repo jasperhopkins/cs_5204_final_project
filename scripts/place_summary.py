@@ -20,6 +20,8 @@ METRICS = [  # key, header, format
     ("sess_p90", "sess P90", "{:.1f}"),
     ("build_p90", "build P90", "{:.1f}"),
     ("chat_p90", "chat P90", "{:.1f}"),
+    ("scan_p90", "scan P90", "{:.1f}"),
+    ("stage_s", "staging s", "{:.1f}"),
     ("queue_p90", "queue P90", "{:.1f}"),
     ("throughput_per_min", "thru/min", "{:.1f}"),
     ("llm_p50", "LLM P50", "{:.2f}"),
@@ -28,7 +30,16 @@ METRICS = [  # key, header, format
     ("gpu_busy", "GPU busy", "{:.0%}"),
     ("stretch_max", "stretch", "{:.2f}"),
 ]
-POLICY_ORDER = ["round_robin", "least_load", "regal_noadmit", "regal"]
+POLICY_ORDER = [
+    "round_robin",
+    "least_load",
+    "central_fifo",
+    "regal_noadmit",
+    "regal_nod1",
+    "regal_sesscap",
+    "regal_nodata",
+    "regal",
+]
 
 
 def cell(values: list[float], fmt: str) -> str:
@@ -65,8 +76,7 @@ def main() -> None:
         rows = []
         for pol in [p for p in POLICY_ORDER if p in by_policy]:
             ps = by_policy[pol]
-            rows.append([pol, *(cell([p[k] for p in ps if p[k] == p[k]], f)
-                                for k, _, f in METRICS)])  # fmt: skip
+            rows.append([pol, *(cell(_values(ps, k), f) for k, _, f in METRICS)])
         if args.markdown:
             print("| " + " | ".join(headers) + " |")
             print("|" + "---|" * len(headers))
@@ -89,6 +99,11 @@ def main() -> None:
             peaks.append(f"{pol} " + " ".join(f"{n}:{v:.1f}" for n, v in peak.items()))
         print("build placements (summed over seeds): " + "; ".join(builds))
         print("peak busy cores on GPU nodes (mean over seeds): " + "; ".join(peaks))
+
+
+def _values(ps: list[dict], key: str) -> list[float]:
+    """The metric over seeds, skipping NaN (no such sessions) and older runs without it."""
+    return [v for p in ps if (v := p.get(key)) is not None and v == v]
 
 
 def _sum(dicts: list[dict[str, int]]) -> dict[str, int]:

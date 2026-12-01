@@ -15,6 +15,7 @@ from starlette.routing import Route
 
 from regal.sched.cluster import Cluster, NodeState, WorkerState
 from regal.sched.policy import (
+    CentralFifo,
     Demand,
     DemandModel,
     LeastLoad,
@@ -45,16 +46,22 @@ class FakeToolNodes:
         self.usage: dict[str, tuple[float, ...]] = {}
         self.down: set[str] = set()
         self.boxes: dict[str, list[dict]] = {h: [] for h in cores}  # GET /v1/sandboxes
+        self.extra: dict[str, dict] = {h: {} for h in cores}  # more GET /v1/node fields
+        self.d1: dict[str, dict] = {}  # sandbox -> D1 summary
+        self.llm: dict[str, dict] = {}  # router: session -> usage
 
     def app(self, host: str) -> Starlette:
         async def node(_: Request):
-            return JSONResponse({"cores": self.cores[host], "busy_cores": self.busy[host],
-                                 "sandboxes": 0, "max_sandboxes": 16})  # fmt: skip
+            body = {"cores": self.cores[host], "busy_cores": self.busy[host],
+                    "sandboxes": 0, "max_sandboxes": 16}  # fmt: skip
+            return JSONResponse(body | self.extra[host])
 
         async def sandbox(request: Request):
-            cpu_s, active_s, *tool_s = self.usage[request.path_params["sid"]]
+            sid = request.path_params["sid"]
+            cpu_s, active_s, *tool_s = self.usage[sid]
             return JSONResponse({"cpu_s": cpu_s, "active_s": active_s,
-                                 "tool_s": tool_s[0] if tool_s else None})  # fmt: skip
+                                 "tool_s": tool_s[0] if tool_s else None,
+                                 "d1": self.d1.get(sid)})  # fmt: skip
 
         async def boxes(_: Request):
             return JSONResponse({"sandboxes": self.boxes[host]})
@@ -62,9 +69,17 @@ class FakeToolNodes:
         return Starlette(routes=[Route("/v1/node", node), Route("/v1/sandboxes", boxes),
                                  Route("/v1/sandboxes/{sid}", sandbox)])  # fmt: skip
 
+    def router(self) -> Starlette:
+        async def usage(request: Request):
+            u = self.llm.get(request.path_params["session"])
+            return JSONResponse(u or {"error": "no"}, status_code=200 if u else 404)
+
+        return Starlette(routes=[Route("/v1/sessions/{session}", usage)])
+
     def client(self) -> httpx.AsyncClient:
         fakes = self
         apps = {f"{h}:9200": httpx.ASGITransport(app=self.app(h)) for h in self.cores}
+        apps["router:8080"] = httpx.ASGITransport(app=self.router())
 
         class Transport(httpx.AsyncBaseTransport):
             async def handle_async_request(self, request):
@@ -316,3 +331,191 @@ def test_live_estimates_need_enough_tool_time_and_yield_to_finished_sessions():
     m.record("w", cpu_s=10, active_s=10, tool_s=5)
     m.observe_live({"w": [(3.0, 10, 1.0)]})  # ignored now
     assert m.predict("w").source == "learned" and "w" not in m.live
+
+
+# --- D1 signals (step 1) ------------------------------------------------------------
+
+
+def d1(steps: int, tool_s: float, work_cpu_s: float, disk: int = 0) -> dict:
+    return {"steps": steps, "tool_s": tool_s, "work_cpu_s": work_cpu_s, "disk_bytes": disk}
+
+
+def test_d1_labels_replace_cgroup_counters_unless_ablated():
+    # The cgroup saw 12 CPU s over 6 s of tools (2 cores), but 4 s of that CPU was the
+    # harness (podman exec); D1's labelled work is 8 CPU s over 8 s of steps: 1 core.
+    with_d1, without = DemandModel(), DemandModel(use_d1=False)
+    for m in (with_d1, without):
+        m.record("w", cpu_s=12, active_s=20, tool_s=6, d1=d1(4, 8.0, 8.0, disk=2_000))
+    a, b = with_d1.predict("w"), without.predict("w")
+    assert (a.cores, a.intensity, a.disk_bps) == (0.4, 1.0, 100)
+    assert (b.cores, b.intensity, b.disk_bps) == (0.6, 2.0, None)
+    # A tool node without D1 summaries: cgroup counters either way.
+    m = DemandModel()
+    m.record("old", cpu_s=12, active_s=20, tool_s=6, d1=None)
+    assert m.predict("old").intensity == 2.0
+
+
+def test_d1_steps_give_a_live_estimate_before_a_second_of_tool_time():
+    m = DemandModel(min_live_tool_s=1.0, min_live_steps=2)
+    rows = [(0.9, 5, 0.5, d1(2, 0.5, 0.9))]  # two classified steps in 0.5 s
+    m.observe_live({"w": rows})
+    d = m.predict("w")
+    assert (d.source, d.intensity) == ("live", 1.8)
+    nod1 = DemandModel(min_live_tool_s=1.0, use_d1=False)
+    nod1.observe_live({"w": rows})
+    assert nod1.predict("w").source == "prior"  # waits for a second of tool time
+    m.observe_live({"w": [(0.9, 5, 0.5, d1(1, 0.5, 0.9))]})  # one step is not enough
+    assert m.predict("w").source == "prior"
+
+
+async def test_predicted_inflight_cores_count_before_the_measurement_sees_them():
+    fakes = FakeToolNodes({"gpu0": 4, "cpu0": 4})
+    fakes.extra["cpu0"] = {"inflight": {"count": 1, "expected_cores": 4.0}}
+    fakes.extra["gpu0"] = {"inflight": {"count": 1, "expected_cores": 4.0}}
+    cluster = await make_cluster(fakes)
+    assert cluster.nodes["cpu0"].inflight_cores == 4.0
+    assert build_policy("regal").place(req("h", 2.0), cluster) is None  # both just got bursts
+    assert build_policy("regal_nod1").place(req("h", 2.0), cluster).node.name == "cpu0"
+    fakes.extra["cpu0"] = {"inflight": {"count": 1, "expected_cores": 1.0}}
+    await cluster.poll_once()
+    assert build_policy("regal").place(req("h", 2.0), cluster).node.name == "cpu0"
+
+
+# --- GPU demand (step 3) ------------------------------------------------------------
+
+GPU_CONFIG = {**CONFIG, "worker_max_sessions": 2, "worker_slots": 2, "worker_tpot_ms": 10,
+              "worker_prefill_ms_per_1k": 100, "router": "http://router:8080"}  # fmt: skip
+
+
+def gpu_req(session: str, gpu: float | None) -> SessionRequest:
+    return SessionRequest(session, None, Demand(0.1, "hint", gpu=gpu))
+
+
+async def test_workers_admit_by_expected_decode_slots_not_session_count():
+    cluster = await make_cluster(FakeToolNodes({"gpu0": 4, "cpu0": 4}), GPU_CONFIG)
+    w = cluster.workers["http://gpu0:8000"]
+    assert (w.slots, w.tpot_ms, w.max_sessions) == (2, 10.0, 2)
+    regal = Regal(gpu_overcommit=1.0)
+    sesscap = build_policy("regal_sesscap")
+    # Five tool-heavy sessions each keep 0.3 slots busy: 1.5 of 2 slots. The session cap
+    # of 2 would have stopped at two.
+    w.sessions = {f"b{i}" for i in range(5)}
+    w.gpu = dict.fromkeys(w.sessions, 0.3)
+    assert sesscap.place(gpu_req("x", 0.3), cluster) is None
+    assert regal.place(gpu_req("x", 0.3), cluster) is not None
+    assert regal.place(gpu_req("chat", 0.9), cluster) is None  # 1.5 + 0.9 > 2
+    assert regal.place(gpu_req("new", None), cluster) is None  # unknown counts as 1 slot
+    w.kv_sessions = 5  # KV memory caps sessions regardless of slots
+    assert regal.place(gpu_req("x", 0.1), cluster) is None
+
+
+async def test_release_learns_gpu_demand_from_the_router():
+    fakes = FakeToolNodes({"gpu0": 4, "cpu0": 4})
+    cluster = await make_cluster(fakes, GPU_CONFIG)
+    sched = Scheduler(cluster, Regal())
+    await sched.admit("s1", "chat", hint=0.1)
+    assert cluster.workers["http://gpu0:8000"].gpu == {"s1": 1.0}  # prior: a full slot
+    fakes.usage["sb1"] = (1.0, 20.0, 2.0)
+    fakes.d1["sb1"] = d1(4, 2.0, 1.0)
+    # 600 decode tokens x 10 ms + 2000 uncached prompt tokens x 0.1 ms = 6.2 GPU s,
+    # against 2 s of tools: 6.2 / 8.2 of a slot.
+    fakes.llm["s1"] = {"calls": 4, "prompt_tokens": 9000, "cached_tokens": 7000,
+                       "completion_tokens": 600, "llm_s": 30.0}  # fmt: skip
+    out = await sched.release("s1", sandbox="sb1")
+    assert out["learned_gpu"] == pytest.approx(6.2 / 8.2)
+    d = sched.demand.predict("chat")
+    assert d.gpu == pytest.approx(6.2 / 8.2) and d.intensity == 0.5
+    assert cluster.workers["http://gpu0:8000"].gpu == {}
+
+
+# --- data locality (step 2) ---------------------------------------------------------
+
+GB = 1_000_000_000
+
+
+async def data_cluster(fakes: FakeToolNodes) -> Cluster:
+    fakes.extra["gpu0"] = {"datasets": {"corpus": 2 * GB}}
+    return await make_cluster(fakes, {**CONFIG, "worker_max_sessions": 10,
+                                      "link_bps": GB})  # fmt: skip
+
+
+def data_req(session: str, cores: float, data: list[str], arrived: float | None = None):
+    r = SessionRequest(session, None, Demand(cores, "hint"), data)
+    if arrived is not None:
+        r.arrived = arrived
+    return r
+
+
+async def test_sessions_go_where_their_data_is():
+    cluster = await data_cluster(FakeToolNodes({"gpu0": 4, "cpu0": 4}))
+    assert cluster.dataset_bytes("corpus") == 2 * GB
+    regal = Regal()
+    # Heavy: cpu0 has more headroom, but gpu0 holds the 2 GB corpus (2 s to fetch).
+    p = regal.place(data_req("h", 2.0, ["corpus"]), cluster)
+    assert (p.node.name, p.reason) == ("gpu0", "heavy_data_local")
+    assert (
+        build_policy("regal_nodata").place(data_req("h", 2.0, ["corpus"]), cluster).node.name
+        == "cpu0"
+    )
+    # A dataset nobody holds costs nothing to choose between nodes.
+    assert regal.place(data_req("h", 2.0, ["other"]), cluster).node.name == "cpu0"
+
+
+async def test_waits_for_the_data_holder_no_longer_than_fetching_takes():
+    import time
+
+    cluster = await data_cluster(FakeToolNodes({"gpu0": 4, "cpu0": 4}))
+    cluster.nodes["gpu0"].sessions = {"x": 3.0}  # the holder is full
+    regal = Regal()
+    fresh = data_req("h", 1.0, ["corpus"])
+    assert regal.place(fresh, cluster) is None  # 2 s to fetch: worth waiting a bit
+    waited = data_req("h", 1.0, ["corpus"], arrived=time.monotonic() - 2.5)
+    p = regal.place(waited, cluster)
+    assert (p.node.name, p.reason) == ("cpu0", "heavy_data_fetch")
+    assert Regal(admission=False).place(fresh, cluster).node.name == "cpu0"
+
+
+async def test_the_next_session_follows_data_on_its_way():
+    fakes = FakeToolNodes({"gpu0": 4, "cpu0": 4})
+    cluster = await data_cluster(fakes)
+    cluster.nodes["gpu0"].sessions = {"x": 3.0}
+    sched = Scheduler(cluster, build_policy("regal_noadmit"))
+    a = await sched.admit("a", "scan", hint=1.0, data=["corpus"])
+    assert (a["node"], a["data_fetch"]) == ("cpu0", ["corpus"])
+    assert cluster.nodes["cpu0"].holds("corpus")
+    cluster.nodes["gpu0"].sessions = {}
+    b = await sched.admit("b", "scan", hint=1.0, data=["corpus"])
+    assert b["node"] == "cpu0" and b["data_fetch"] == []  # more headroom, and warm
+    # The node reports it once staged; a node that never got it forgets the promise.
+    fakes.extra["cpu0"] = {"datasets": {"corpus": 2 * GB}}
+    await cluster.poll_once()
+    assert cluster.nodes["cpu0"].incoming == {} and cluster.nodes["cpu0"].holds("corpus")
+
+
+# --- centralized baseline (step 4) --------------------------------------------------
+
+
+async def test_central_fifo_has_one_queue_and_global_admission():
+    fakes = FakeToolNodes({"gpu0": 4, "cpu0": 4})
+    cluster = await make_cluster(fakes)  # worker cap: 2 sessions
+    sched = Scheduler(cluster, CentralFifo())
+    fakes.busy["cpu0"] = 1.0
+    await cluster.poll_once()
+    a = await sched.admit("a", "build", hint=4.0)
+    assert (a["node"], a["queue"], a["reason"]) == ("gpu0", "all", "central")  # least busy
+    await sched.admit("b", "chat", hint=0.1)
+    # Worker full: both a heavy and a light session wait, in one FIFO.
+    c = asyncio.create_task(sched.admit("c", "build", hint=4.0, timeout_s=5))
+    d = asyncio.create_task(sched.admit("d", "chat", hint=0.1, timeout_s=5))
+    await asyncio.sleep(0.01)
+    assert sched.state()["queues"] == {"all": ["c", "d"]}
+    await sched.release("a")
+    assert (await asyncio.wait_for(c, 1))["session"] == "c"
+    assert not d.done()  # head-of-line: d waits behind c for the next slot
+    # Every node at or above its cores: wait even with a free worker slot.
+    await sched.release("b")
+    await asyncio.wait_for(d, 1)
+    await sched.release("c")
+    fakes.busy.update(gpu0=4.0, cpu0=4.0)
+    await cluster.poll_once()
+    assert CentralFifo().place(req("e", 0.1), cluster) is None

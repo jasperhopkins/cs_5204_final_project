@@ -49,6 +49,10 @@ class RegalMcpEnvironmentConfig(DockerEnvironmentConfig):
     memory: str = "4g"
     network: bool = False
     """Sandbox limits on a tool node, which ignores ``run_args``."""
+    datasets: list[str] = []
+    """Datasets mounted read-only at /data/<name> (tool node only)."""
+    dataset_archives: dict[str, str] = {}
+    """Tar archives to stage a dataset from when the tool node doesn't hold it."""
 
 
 class RegalMcpEnvironment(DockerEnvironment):
@@ -111,6 +115,10 @@ class RegalMcpEnvironment(DockerEnvironment):
         cfg = self.config
         if cfg.tool_node:
             self.node = ToolNodeClient(cfg.tool_node, token=cfg.tool_node_token)
+            for name in cfg.datasets:
+                archive = cfg.dataset_archives.get(name)
+                if archive and self.node.ensure_dataset(name, archive):
+                    self.logger.info(f"Staged dataset {name} on the tool node")
             sbx = self.node.create(
                 cfg.session_id,
                 image=cfg.image,
@@ -120,11 +128,14 @@ class RegalMcpEnvironment(DockerEnvironment):
                 network=cfg.network,
                 env=self._env(),
                 interpreter=list(cfg.interpreter),
+                datasets=list(cfg.datasets) or None,
             )
             self.container_id = sbx["id"]  # the sandbox id stands in for the container
             self.node_id = sbx.get("node_id")
             self.logger.info(f"Started sandbox {sbx['id']} on tool node {self.node_id}")
             return
+        if cfg.datasets:
+            raise ValueError("datasets need a tool node (tool_node=...)")
         # Unlike Docker, Podman refuses a `-w` directory that doesn't exist in the image.
         cwd = self.config.cwd
         self.config.cwd = "/"
