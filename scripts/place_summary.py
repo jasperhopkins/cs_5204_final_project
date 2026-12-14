@@ -39,6 +39,7 @@ POLICY_ORDER = [
     "regal_sesscap",
     "regal_nodata",
     "regal",
+    "regal_calls",
 ]
 
 

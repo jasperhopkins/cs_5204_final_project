@@ -136,6 +136,7 @@ def _run_placed(
         network=args.network,
         datasets=list(args.datasets),
         dataset_archives={k: v for k, v in args.datasets.items() if v},
+        offload=args.offload,
         proxy_args=[
             *(["--profile", str(args.profile)] if args.profile else []),
             *(["--bus", str(args.bus)] if args.bus else []),
@@ -233,6 +234,9 @@ def main() -> None:
         "--scheduler", help="ask this regal-scheduler where to run each session (base URL)"
     )
     ap.add_argument("--workload", help="workload label the scheduler learns CPU demand for")
+    ap.add_argument("--offload", action="store_true",
+                    help="let the tool node run heavy calls on other nodes (scheduler "
+                    "policy regal_calls); the task's state must live under /work")  # fmt: skip
     ap.add_argument("--data", action="append", default=[], metavar="NAME[=ARCHIVE]",
                     help="mount dataset NAME at /data/NAME (tool node); stage it from the "
                     "tar ARCHIVE if the node lacks it (repeatable)")  # fmt: skip

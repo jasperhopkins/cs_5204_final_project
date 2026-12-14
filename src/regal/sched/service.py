@@ -31,6 +31,20 @@ baselines wait only when every node is at its sandbox cap.
 ``data`` lists the datasets the session's tools read (D3b). After placing a session on a
 node without them, the scheduler counts them as on their way there, so the next
 session that needs them follows.
+
+**Tool calls** (``regal_calls`` only; other policies answer "home" at once). A tool node
+started with ``--scheduler`` asks before running a call D1 predicts to be heavy:
+
+    POST   /v1/calls           {session, home, cores, duration_s, offloadable?, data?,
+                                sync_bytes?: {tool node URL: bytes}, workdir_bytes?, key?}
+                               -> {call, node, tool_node, reason, est_s, home_s, waited_ms}
+                               blocks while the call waits for room
+    DELETE /v1/calls/{id}      {cpu_s?, wall_s?, sync_s?, sync_bytes?} when it has finished
+
+An admitted call's cores count on its node until it finishes, so the next decision sees
+it at once, ahead of any poll. Calls that wait are re-examined whenever a call or session
+ends and after every poll; each waits at most its ski-rental budget, then runs at the
+best candidate.
 """
 
 from __future__ import annotations
@@ -56,6 +70,9 @@ from starlette.routing import Route
 from regal.sched.cluster import Cluster, Usage
 from regal.sched.policy import (
     POLICIES,
+    CallPlacement,
+    CallPlacer,
+    CallRequest,
     DemandModel,
     Placement,
     PlacementPolicy,
@@ -74,6 +91,19 @@ class _Waiter:
     fut: asyncio.Future
     enqueued: float
     queue: str
+
+
+@dataclass(slots=True)
+class _CallWaiter:
+    req: CallRequest
+    fut: asyncio.Future
+
+
+@dataclass(slots=True)
+class _ActiveCall:
+    req: CallRequest
+    placement: CallPlacement
+    admitted: float  # monotonic
 
 
 @dataclass(slots=True)
@@ -123,6 +153,10 @@ class Scheduler:
         self.admitted: Counter[str] = Counter()  # by reason
         self.timeouts = 0
         self.released = 0
+        self.call_waiters: list[_CallWaiter] = []
+        self.calls: dict[str, _ActiveCall] = {}
+        self.calls_admitted: Counter[str] = Counter()  # by reason
+        self._call_ids = 0
 
     def _queue_of(self, req: SessionRequest) -> str:
         if "all" in self.queues:
@@ -234,6 +268,7 @@ class Scheduler:
                         "llm": llm, "gpu": gpu,
                         "learned_cores": learned})  # fmt: skip
         self.drain()
+        self.drain_calls()
         return {"session": session, "learned_cores": learned, "learned_gpu": gpu}
 
     @staticmethod
@@ -247,6 +282,139 @@ class Scheduler:
         if usage is not None and usage.d1 and usage.d1.get("tool_s"):
             tool_s = float(usage.d1["tool_s"])
         return gpu_s / (gpu_s + tool_s) if gpu_s + tool_s > 0 else None
+
+    # tool calls
+
+    @property
+    def call_placer(self):
+        return getattr(self.policy, "calls", None)
+
+    async def admit_call(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Where a tool call runs (see the module notes). Raises ValueError on a bad
+        request."""
+        session = str(body["session"])
+        cores = max(0.0, float(body["cores"]))
+        duration_s = max(0.0, float(body["duration_s"]))
+        self._call_ids += 1
+        call = f"c{self._call_ids}"
+        home = self.cluster.node_of(body.get("home"))
+        placer = self.call_placer
+        t0 = time.monotonic()
+        if home is None or placer is None:
+            # No call-level policy, or a tool node the cluster file doesn't list: run it
+            # where it is, untracked.
+            return {"call": None, "node": home.name if home else None,
+                    "tool_node": body.get("home"), "reason": "call_untracked",
+                    "waited_ms": 0.0}  # fmt: skip
+        act = self.active.get(session)
+        sync = {}
+        for url, nbytes in (body.get("sync_bytes") or {}).items():
+            n = self.cluster.node_of(url)
+            if n is not None:
+                sync[n.name] = int(nbytes)
+        req = CallRequest(
+            call=call,
+            session=session,
+            home=home,
+            cores=cores,
+            duration_s=duration_s,
+            offloadable=bool(body.get("offloadable", False)),
+            data=list(act.req.data if act else body.get("data") or []),
+            sync_bytes=sync,
+            workdir_bytes=int(body.get("workdir_bytes") or 0),
+            arrived=t0,
+        )
+        key = body.get("key")
+        p = placer.place(req, self.cluster)
+        if p is None:
+            wait, budget, room = placer.worth_waiting(req, self.cluster)
+            if not wait:
+                p = placer.place(req, self.cluster, force=True)
+                assert p is not None
+                return self._commit_call(req, p, key, room_s=room)
+            fut = asyncio.get_running_loop().create_future()
+            waiter = _CallWaiter(req, fut)
+            self.call_waiters.append(waiter)
+            self.log.write({"event": "call_queued", "call": call, "session": session,
+                            "key": key, "home": home.name, "cores": req.cores,
+                            "duration_s": req.duration_s, "budget_s": round(budget, 3),
+                            "room_s": round(room, 3),
+                            "home_load": round(home.call_load(), 3)})  # fmt: skip
+            try:
+                p = await asyncio.wait_for(asyncio.shield(fut), budget)
+            except TimeoutError:
+                if fut.done():
+                    p = fut.result()
+                else:
+                    fut.cancel()
+                    with contextlib.suppress(ValueError):
+                        self.call_waiters.remove(waiter)
+                    p = placer.place(req, self.cluster, force=True)
+            assert p is not None
+        return self._commit_call(req, p, key)
+
+    def _commit_call(
+        self, req: CallRequest, p: CallPlacement, key: Any, room_s: float | None = None
+    ) -> dict[str, Any]:
+        now = time.monotonic()
+        p.node.calls[req.call] = req.cores
+        p.node.call_ends[req.call] = now + p.est_s
+        self.calls[req.call] = _ActiveCall(req, p, now)
+        self.calls_admitted[p.reason] += 1
+        out = {
+            "call": req.call,
+            "session": req.session,
+            "node": p.node.name,
+            "tool_node": p.node.tool_node,
+            "reason": p.reason,
+            "est_s": round(p.est_s, 3),
+            "home_s": round(p.home_s, 3),
+            "waited_ms": round((now - req.arrived) * 1000, 1),
+        }
+        self.log.write({"event": "call_admit", **out, "key": key, "home": req.home.name,
+                        "cores": req.cores, "duration_s": req.duration_s,
+                        "node_call_load": round(p.node.call_load(), 3),
+                        "home_call_load": round(req.home.call_load(), 3),
+                        **({} if room_s is None else {"room_s": round(room_s, 3)})})  # fmt: skip
+        return out
+
+    def release_call(self, call: str, observed: dict[str, Any] | None = None) -> bool:
+        act = self.calls.pop(call, None)
+        if act is None:
+            return False
+        act.placement.node.calls.pop(call, None)
+        act.placement.node.call_ends.pop(call, None)
+        self.log.write({"event": "call_done", "call": call, "session": act.req.session,
+                        "node": act.placement.node.name, "reason": act.placement.reason,
+                        "cores": act.req.cores, "duration_s": act.req.duration_s,
+                        "est_s": round(act.placement.est_s, 3),
+                        "held_s": round(time.monotonic() - act.admitted, 3),
+                        **(observed or {})})  # fmt: skip
+        self.drain_calls()
+        return True
+
+    def drain_calls(self) -> None:
+        """Admit waiting calls that fit now, oldest first. Calls differ in where they may
+        run, so one that can't run doesn't block the others."""
+        placer = self.call_placer
+        if placer is None:
+            return
+        for w in list(self.call_waiters):
+            if w.fut.done():
+                self.call_waiters.remove(w)
+                continue
+            p = placer.place(w.req, self.cluster)
+            if p is not None:
+                self.call_waiters.remove(w)
+                w.fut.set_result(p)
+
+    def expire_calls(self, ttl_s: float = 3600.0) -> None:
+        """Forget calls whose tool node never reported them finished."""
+        now = time.monotonic()
+        for call, act in list(self.calls.items()):
+            if now - act.admitted > ttl_s:
+                self.log.write({"event": "call_expired", "call": call})
+                self.release_call(call)
 
     def learn_live(self) -> None:
         """Estimate workloads that have no finished session from their running ones."""
@@ -309,7 +477,9 @@ class Scheduler:
             await self.cluster.poll_once()
             self.learn_live()
             self.expire()
+            self.expire_calls()
             self.drain()
+            self.drain_calls()
             await asyncio.sleep(interval_s)
 
     def state(self) -> dict[str, Any]:
@@ -322,6 +492,11 @@ class Scheduler:
             "timeouts": self.timeouts,
             "released": self.released,
             "demand": self.demand.state(),
+            "calls": {
+                "active": len(self.calls),
+                "waiting": len(self.call_waiters),
+                "admitted": dict(self.calls_admitted),
+            },  # fmt: skip
         }
 
     def metrics(self) -> str:
@@ -331,6 +506,9 @@ class Scheduler:
         lines += [f'regal_sched_admitted_total{{reason="{r}"}} {n}'
                   for r, n in sorted(self.admitted.items())]  # fmt: skip
         lines.append(f"regal_sched_timeouts_total {self.timeouts}")
+        lines += [f'regal_sched_calls_admitted_total{{reason="{r}"}} {n}'
+                  for r, n in sorted(self.calls_admitted.items())]  # fmt: skip
+        lines.append(f"regal_sched_calls_waiting {len(self.call_waiters)}")
         for name, n in self.cluster.nodes.items():
             lbl = f'node="{name}",class="{n.node_class}"'
             lines.append(f"regal_sched_node_predicted_cores{{{lbl}}} {n.predicted_cores:.3f}")
@@ -383,6 +561,28 @@ class Scheduler:
                 return JSONResponse({"error": "no such session"}, status_code=404)
             return JSONResponse(out)
 
+        async def admit_call(request: Request) -> Response:
+            try:
+                body = json.loads(await request.body())
+                if not isinstance(body, dict):
+                    raise ValueError("body must be a JSON object")
+                out = await self.admit_call(body)
+            except (ValueError, KeyError, TypeError) as e:
+                return JSONResponse({"error": f"bad request: {e}"}, status_code=400)
+            return JSONResponse(out)
+
+        async def release_call(request: Request) -> Response:
+            try:
+                raw = await request.body()
+                observed = json.loads(raw) if raw else {}
+                if not isinstance(observed, dict):
+                    raise ValueError("body must be a JSON object")
+            except ValueError as e:
+                return JSONResponse({"error": f"bad request: {e}"}, status_code=400)
+            if not self.release_call(request.path_params["call"], observed):
+                return JSONResponse({"error": "no such call"}, status_code=404)
+            return Response(status_code=204)
+
         async def cluster(_: Request) -> Response:
             return JSONResponse(self.state())
 
@@ -396,6 +596,8 @@ class Scheduler:
             routes=[
                 Route("/v1/sessions", admit, methods=["POST"]),
                 Route("/v1/sessions/{session}", release, methods=["DELETE"]),
+                Route("/v1/calls", admit_call, methods=["POST"]),
+                Route("/v1/calls/{call}", release_call, methods=["DELETE"]),
                 Route("/v1/cluster", cluster),
                 Route("/metrics", metrics),
                 Route("/healthz", healthz),
@@ -419,6 +621,13 @@ def main() -> None:
                     help="expected cores of a workload never seen and without a hint")  # fmt: skip
     ap.add_argument("--gpu-overcommit", type=float, default=2.0,
                     help="regal: expected decode slots allowed per worker slot")  # fmt: skip
+    g = ap.add_argument_group("tool calls (regal_calls)")
+    g.add_argument("--offload-margin", type=float, default=0.2,
+                   help="another node must beat home by this share of the call")  # fmt: skip
+    g.add_argument("--satellite-create-s", type=float, default=2.0,
+                   help="expected seconds to create a satellite sandbox on a node")  # fmt: skip
+    g.add_argument("--max-call-wait-s", type=float, default=30.0,
+                   help="longest a call waits for room before running anyway")  # fmt: skip
     ap.add_argument("--router", help="regal-router URL for per-session LLM usage "
                     "(overrides the cluster file's)")  # fmt: skip
     ap.add_argument("--token", default=os.environ.get("REGAL_TOOL_NODE_TOKEN"),
@@ -429,7 +638,18 @@ def main() -> None:
         cluster.router = args.router.rstrip("/")
     sched = Scheduler(
         cluster,
-        build_policy(args.policy, args.overcommit, args.light_cores, args.gpu_overcommit),
+        build_policy(
+            args.policy,
+            args.overcommit,
+            args.light_cores,
+            args.gpu_overcommit,
+            CallPlacer(
+                args.overcommit,
+                args.offload_margin,
+                args.satellite_create_s,
+                max_wait_s=args.max_call_wait_s,
+            ),  # fmt: skip
+        ),
         DemandModel(args.prior_cores, use_d1=args.policy != "regal_nod1"),
         DecisionLog(args.log),
     )

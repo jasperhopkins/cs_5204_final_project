@@ -1,0 +1,18 @@
+% Figure: the lessons at a glance.
+\begin{tikzpicture}[
+    font=\scriptsize,
+    card/.style={draw=black!50, rounded corners=3pt, align=left, text width=3.55cm, minimum height=1.32cm, inner sep=4pt, fill=white},
+    hd/.style={font=\scriptsize\bfseries, text=vtmaroon}
+  ]
+  \foreach \x/\y/\h/\t in {
+    0/0/{Learn the bottleneck}/{GPU-bound here, tool-bound elsewhere. Measure each workload.},
+    3.95/0/{Commands predict cost}/{The tool name says nothing; the command line says a lot.},
+    0/-1.55/{Measuring is an OS job}/{cgroups, writeback and \texttt{/proc} races decide the numbers.},
+    3.95/-1.55/{Place state, not calls}/{Cache, files and data are costly to move; one call is not.},
+    0/-3.1/{Count what fills up}/{Decode-slot demand beats a session count.},
+    3.95/-3.1/{Accurate $\neq$ useful}/{Predictions matter only when a node is full.},
+    0/-4.65/{The CPU scheduler helped}/{EEVDF kept our mock engine within 5\% under 4$\times$ load; not shown on real vLLM.},
+    3.95/-4.65/{Simple often wins}/{Session affinity beat a smarter cache rule.}} {
+    \node[card, anchor=north west] at (\x,\y) {{\color{vtmaroon}\textbf{\h}}\\[2pt]\t};
+  }
+\end{tikzpicture}

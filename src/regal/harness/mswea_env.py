@@ -53,6 +53,9 @@ class RegalMcpEnvironmentConfig(DockerEnvironmentConfig):
     """Datasets mounted read-only at /data/<name> (tool node only)."""
     dataset_archives: dict[str, str] = {}
     """Tar archives to stage a dataset from when the tool node doesn't hold it."""
+    offload: bool = False
+    """Let the tool node run single tool calls on other nodes (``regal_calls``): the
+    task's state must live under ``cwd``, which is copied there and back."""
 
 
 class RegalMcpEnvironment(DockerEnvironment):
@@ -129,6 +132,7 @@ class RegalMcpEnvironment(DockerEnvironment):
                 env=self._env(),
                 interpreter=list(cfg.interpreter),
                 datasets=list(cfg.datasets) or None,
+                offload=cfg.offload or None,
             )
             self.container_id = sbx["id"]  # the sandbox id stands in for the container
             self.node_id = sbx.get("node_id")

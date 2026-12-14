@@ -15,6 +15,8 @@ from starlette.routing import Route
 
 from regal.sched.cluster import Cluster, NodeState, WorkerState
 from regal.sched.policy import (
+    CallPlacer,
+    CallRequest,
     CentralFifo,
     Demand,
     DemandModel,
@@ -519,3 +521,144 @@ async def test_central_fifo_has_one_queue_and_global_admission():
     fakes.busy.update(gpu0=4.0, cpu0=4.0)
     await cluster.poll_once()
     assert CentralFifo().place(req("e", 0.1), cluster) is None
+
+
+# --- tool-call admission and placement (regal_calls) --------------------------------
+
+GPU0, CPU0 = "http://gpu0:9200", "http://cpu0:9200"
+
+
+def call_req(cluster, cores, duration_s, offloadable=True, data=(), sync=None, wd=0):
+    return CallRequest("c", "s", cluster.nodes["gpu0"], cores, duration_s, offloadable,
+                       list(data), sync or {}, wd)  # fmt: skip
+
+
+async def test_a_call_runs_at_home_while_home_has_room():
+    cluster = await make_cluster(FakeToolNodes({"gpu0": 4, "cpu0": 4}))
+    p = CallPlacer().place(call_req(cluster, 2.0, 4.0), cluster)
+    assert (p.node.name, p.reason, p.est_s) == ("gpu0", "call_home", 4.0)
+
+
+async def test_a_call_moves_only_when_the_move_pays_for_itself():
+    cluster = await make_cluster(FakeToolNodes({"gpu0": 4, "cpu0": 4}))
+    cluster.nodes["gpu0"].calls = {"x": 3.0}  # home (3 cores for tools) is full
+    placer = CallPlacer()
+    # 4 s call: 6.7 s shared at home; 6.3 s on cpu0 with a new satellite (2 s to create):
+    # not better by the 0.8 s margin, so it waits for home, at most 2.3 s.
+    short = call_req(cluster, 2.0, 4.0)
+    assert placer.place(short, cluster) is None
+    assert round(placer.wait_budget_s(short, cluster), 2) == 2.3
+    # With a satellite already there and in step, moving costs only the sync overhead.
+    p = placer.place(call_req(cluster, 2.0, 4.0, sync={"cpu0": 0}), cluster)
+    assert (p.node.name, p.reason) == ("cpu0", "call_offload")
+    # A long call pays for creating the satellite.
+    p = placer.place(call_req(cluster, 2.0, 10.0), cluster)
+    assert (p.node.name, round(p.est_s, 1), round(p.home_s, 1)) == ("cpu0", 12.3, 16.7)
+    # Changed files cost link time: 10 GB at 1 GB/s outweighs the slowdown at home.
+    cluster.link_bps = GB
+    assert placer.place(call_req(cluster, 2.0, 10.0, wd=10 * GB), cluster) is None
+    # Not offloadable: wait for home; forced, run there overcommitted.
+    stuck = call_req(cluster, 2.0, 10.0, offloadable=False)
+    assert placer.place(stuck, cluster) is None
+    assert placer.place(stuck, cluster, force=True).reason == "call_home_overcommit"
+
+
+async def test_a_call_only_moves_to_nodes_that_hold_its_data():
+    fakes = FakeToolNodes({"gpu0": 4, "cpu0": 4})
+    cluster = await make_cluster(fakes)
+    cluster.nodes["gpu0"].calls = {"x": 3.0}
+    placer = CallPlacer()
+    assert placer.place(call_req(cluster, 2.0, 10.0, data=["corpus"]), cluster) is None
+    cluster.nodes["cpu0"].incoming = {"corpus": 0.0}  # on its way is not enough
+    assert placer.place(call_req(cluster, 2.0, 10.0, data=["corpus"]), cluster) is None
+    fakes.extra["cpu0"] = {"datasets": {"corpus": GB}}
+    await cluster.poll_once()
+    p = placer.place(call_req(cluster, 2.0, 10.0, data=["corpus"]), cluster)
+    assert p.node.name == "cpu0"
+
+
+async def test_call_load_uses_the_ledger_and_d1_predictions_before_the_measurement():
+    fakes = FakeToolNodes({"gpu0": 4, "cpu0": 4})
+    cluster = await make_cluster(fakes)
+    n = cluster.nodes["cpu0"]
+    fakes.busy["cpu0"] = 3.5  # a 5 s window still showing a burst that has ended
+    await cluster.poll_once()
+    assert n.call_load() == 3.5  # no D1: the measurement is all there is
+    fakes.extra["cpu0"] = {"inflight": {"expected_cores": 0.5}}
+    await cluster.poll_once()
+    assert n.call_load() == 0.5
+    n.calls = {"a": 2.0}  # admitted, not reported by the node yet
+    assert n.call_load() == 2.0
+
+
+async def test_scheduler_holds_calls_for_room_and_releases_them_in_order():
+    cluster = await make_cluster(FakeToolNodes({"gpu0": 4, "cpu0": 4}))
+    sched = Scheduler(cluster, build_policy("regal_calls"))
+    a = await sched.admit_call({"session": "s1", "home": GPU0, "cores": 3, "duration_s": 3})
+    assert a["reason"] == "call_home" and cluster.nodes["gpu0"].calls == {a["call"]: 3.0}
+    # b would take 16.7 s shared now (budget 6.7 s); a frees the cores in ~3 s: wait.
+    b = asyncio.create_task(sched.admit_call(
+        {"session": "s2", "home": GPU0, "cores": 2, "duration_s": 10}))  # fmt: skip
+    await asyncio.sleep(0.01)
+    assert not b.done() and sched.state()["calls"]["waiting"] == 1
+    # An offloadable call with a satellite in step on cpu0 doesn't wait.
+    c = await sched.admit_call({"session": "s3", "home": GPU0, "cores": 2, "duration_s": 10,
+                                "offloadable": True, "sync_bytes": {CPU0: 0}})  # fmt: skip
+    assert (c["node"], c["reason"], c["tool_node"]) == ("cpu0", "call_offload", CPU0)
+    assert sched.release_call(a["call"], {"cpu_s": 29.0})
+    b = await asyncio.wait_for(b, 1)
+    assert b["reason"] == "call_home" and b["waited_ms"] > 0
+    assert not sched.release_call(a["call"])  # already released
+    assert sched.state()["calls"]["admitted"] == {"call_home": 2, "call_offload": 1}
+
+
+async def test_a_waiting_call_runs_after_its_ski_rental_budget():
+    cluster = await make_cluster(FakeToolNodes({"gpu0": 4, "cpu0": 4}))
+    sched = Scheduler(cluster, build_policy("regal_calls"))
+    cluster.nodes["gpu0"].calls = {"x": 3.0}
+    # 0.3 s call, 0.4 s shared at home: waiting longer than 0.1 s isn't worth it.
+    out = await asyncio.wait_for(sched.admit_call(
+        {"session": "s", "home": GPU0, "cores": 1, "duration_s": 0.3}), 2)  # fmt: skip
+    assert out["reason"] == "call_home_overcommit" and 90 <= out["waited_ms"] < 1000
+    assert sched.call_waiters == []
+
+
+async def test_a_call_does_not_wait_for_room_that_will_not_come_in_time():
+    cluster = await make_cluster(FakeToolNodes({"gpu0": 4, "cpu0": 4}))
+    sched = Scheduler(cluster, build_policy("regal_calls"))
+    a = await sched.admit_call({"session": "s1", "home": GPU0, "cores": 3, "duration_s": 30})
+    # b: 1.67 s shared now, budget 0.67 s, but a holds the cores for ~30 s: run now.
+    b = await asyncio.wait_for(sched.admit_call(
+        {"session": "s2", "home": GPU0, "cores": 2, "duration_s": 1}), 1)  # fmt: skip
+    assert b["reason"] == "call_home_overcommit" and b["waited_ms"] < 50
+    assert sched.call_waiters == [] and set(cluster.nodes["gpu0"].calls) == {a["call"], b["call"]}
+    placer = sched.policy.calls
+    req = CallRequest("c", "s3", cluster.nodes["gpu0"], 2, 1, False)
+    assert placer.room_in_s(cluster.nodes["gpu0"], req) > 25
+    assert sched.release_call(a["call"]) and sched.release_call(b["call"])
+    assert cluster.nodes["gpu0"].call_ends == {}
+    assert placer.room_in_s(cluster.nodes["gpu0"], req) == 0.0
+
+
+async def test_policies_without_call_placement_leave_calls_alone():
+    cluster = await make_cluster(FakeToolNodes({"gpu0": 4, "cpu0": 4}))
+    sched = Scheduler(cluster, build_policy("regal"))
+    out = await sched.admit_call({"session": "s", "home": GPU0, "cores": 4, "duration_s": 9})
+    assert (out["call"], out["reason"], out["tool_node"]) == (None, "call_untracked", GPU0)
+    assert cluster.nodes["gpu0"].calls == {}
+
+
+async def test_call_http_api():
+    cluster = await make_cluster(FakeToolNodes({"gpu0": 4, "cpu0": 4}))
+    sched = Scheduler(cluster, build_policy("regal_calls"))
+    transport = httpx.ASGITransport(app=sched.app(poll=False))
+    async with httpx.AsyncClient(transport=transport, base_url="http://s") as c:
+        r = await c.post("/v1/calls", json={"session": "s", "home": CPU0, "cores": 1,
+                                            "duration_s": 2})  # fmt: skip
+        assert r.status_code == 200 and r.json()["node"] == "cpu0"
+        call = r.json()["call"]
+        assert (await c.post("/v1/calls", json={"session": "s"})).status_code == 400
+        r = await c.request("DELETE", f"/v1/calls/{call}", json={"cpu_s": 1.9, "wall_s": 2})
+        assert r.status_code == 204
+        assert (await c.delete(f"/v1/calls/{call}")).status_code == 404
+        assert "regal_sched_calls_admitted_total" in (await c.get("/metrics")).text
