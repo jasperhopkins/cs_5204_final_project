@@ -66,6 +66,29 @@ session (design note §3.2). Policies:
 Ablations: ``regal_nod1`` (cgroup counters only, no in-flight predictions),
 ``regal_sesscap`` (GPU-side cap by session count, as before), ``regal_nodata`` (ignores
 where data is).
+
+**Tool calls** (``regal_calls``, design note §9). Session placement picks a session's
+*home* node, where its sandbox and files live. With call-level placement the home tool
+node also asks the scheduler about each tool call D1 predicts to be heavy (approach C's
+cores and duration, refined by the session's own history of that command), before it
+runs. The call may run
+
+* at home, now;
+* on another node, in a *satellite* sandbox the home tool node keeps there for the
+  session, after copying the working directory's changes over (and back after the call),
+  but only on a node that already holds every dataset the session mounts: data never
+  moves for one call, the call moves to the data;
+* later: if no candidate has room for its cores, it waits, but no longer than the
+  slowdown it would suffer running now on the best candidate (ski rental again).
+
+Each candidate's expected completion time is the call's duration stretched by processor
+sharing, ``d * max(1, (load + cores) / capacity)``, plus for a remote node the time to
+create the satellite (if there is none yet) and to copy the changed bytes at
+``link_bps``. ``load`` counts the calls the scheduler admitted there and the predicted
+cores of the calls in flight (``NodeState.call_load``). A remote node must win by
+``offload_margin`` of the call's duration, so that noise in the estimates doesn't move
+calls around. Light calls never ask: they run at home and show up in the node's
+in-flight prediction.
 """
 
 from __future__ import annotations
@@ -228,6 +251,32 @@ class SessionRequest:
 
 
 @dataclass(slots=True)
+class CallRequest:
+    """A tool call about to run in a session's sandbox on its home node."""
+
+    call: str
+    session: str
+    home: NodeState
+    cores: float  # predicted cores while it runs
+    duration_s: float  # predicted duration on an idle node
+    offloadable: bool  # the sandbox allows running calls elsewhere, and this one may
+    data: list[str] = field(default_factory=list)  # datasets the session mounts
+    # bytes to copy to each node that has a satellite of this sandbox (its changes since
+    # the last copy), and to a node without one (the whole working directory)
+    sync_bytes: dict[str, int] = field(default_factory=dict)  # node name -> bytes
+    workdir_bytes: int = 0
+    arrived: float = field(default_factory=time.monotonic)
+
+
+@dataclass(slots=True)
+class CallPlacement:
+    node: NodeState
+    reason: str
+    est_s: float  # expected completion time there, transfer included
+    home_s: float  # ... and at home
+
+
+@dataclass(slots=True)
 class Placement:
     node: NodeState
     worker: WorkerState | None
@@ -318,7 +367,9 @@ class Regal:
         use_data: bool = True,
         gpu_overcommit: float = 2.0,
         name: str | None = None,
+        calls: CallPlacer | None = None,
     ) -> None:
+        self.calls = calls  # call-level admission and placement, if enabled
         self.admission = admission
         self.name = name or ("regal" if admission else "regal_noadmit")
         self.overcommit = overcommit
@@ -415,6 +466,116 @@ class Regal:
         return Placement(min(nodes, key=rank), worker, "overcommitted")
 
 
+class CallPlacer:
+    """Call-level admission and placement (``regal_calls``); see the module notes."""
+
+    def __init__(
+        self,
+        overcommit: float = 1.0,
+        offload_margin: float = 0.2,
+        create_s: float = 2.0,
+        sync_overhead_s: float = 0.3,
+        max_wait_s: float = 30.0,
+    ) -> None:
+        self.overcommit = overcommit
+        self.offload_margin = offload_margin
+        self.create_s = create_s
+        self.sync_overhead_s = sync_overhead_s
+        self.max_wait_s = max_wait_s
+
+    def run_s(self, node: NodeState, req: CallRequest) -> float:
+        """Expected duration on this node now: processor sharing with its calls."""
+        cap = node.capacity
+        if cap <= 0:
+            return float("inf")
+        return req.duration_s * max(1.0, (node.call_load() + req.cores) / cap)
+
+    def transfer_s(self, node: NodeState, req: CallRequest, cluster: Cluster) -> float:
+        if node is req.home:
+            return 0.0
+        if node.name in req.sync_bytes:
+            return self.sync_overhead_s + req.sync_bytes[node.name] / cluster.link_bps
+        return self.create_s + self.sync_overhead_s + req.workdir_bytes / cluster.link_bps
+
+    def fits(self, node: NodeState, req: CallRequest) -> bool:
+        """Room for the call's cores; a call bigger than a node fits an idle one."""
+        budget = node.capacity * self.overcommit
+        return budget > 0 and node.call_load() + min(req.cores, budget) <= budget + 1e-9
+
+    def candidates(self, req: CallRequest, cluster: Cluster) -> list[NodeState]:
+        out = [req.home]
+        if not req.offloadable:
+            return out
+        for n in cluster.nodes.values():
+            if n is req.home or not n.healthy or n.tool_node is None:
+                continue
+            if any(d not in n.datasets for d in req.data):
+                continue  # the data must already be there, not on its way
+            if n.name not in req.sync_bytes and not n.can_host_sandbox():
+                continue  # no satellite yet, and no room to create one
+            out.append(n)
+        return out
+
+    def place(
+        self, req: CallRequest, cluster: Cluster, force: bool = False
+    ) -> CallPlacement | None:
+        """Where the call should run, or None if it should wait. ``force``: it has
+        waited long enough; run it at the best candidate even if none has room."""
+        cands = self.candidates(req, cluster)
+        est = {n.name: self.run_s(n, req) + self.transfer_s(n, req, cluster) for n in cands}
+        home, home_s = req.home, est[req.home.name]
+        if self.fits(home, req):
+            return CallPlacement(home, "call_home", home_s, home_s)
+        # Another node with room, and better than running at home now by the margin.
+        good = [n for n in cands if n is not home and self.fits(n, req)
+                and est[n.name] <= home_s - self.offload_margin * req.duration_s]  # fmt: skip
+        if good:
+            best = min(good, key=lambda n: (est[n.name], n.name))
+            return CallPlacement(best, "call_offload", est[best.name], home_s)
+        if not force:
+            return None
+        best = min(cands, key=lambda n: (est[n.name], n is not home, n.name))
+        if best is not home and est[best.name] > home_s - self.offload_margin * req.duration_s:
+            best = home
+        reason = "call_home_overcommit" if best is home else "call_offload_overcommit"
+        return CallPlacement(best, reason, est[best.name], home_s)
+
+    def room_in_s(self, node: NodeState, req: CallRequest, now: float | None = None) -> float:
+        """When the node is expected to have room for the call: as the calls this
+        scheduler admitted there finish, in their expected order. Infinite if they
+        can't free enough (the load is calls it doesn't track)."""
+        budget = node.capacity * self.overcommit
+        if budget <= 0:
+            return float("inf")
+        need = node.call_load() + min(req.cores, budget) - budget
+        if need <= 1e-9:
+            return 0.0
+        now = time.monotonic() if now is None else now
+        ends = sorted((node.call_ends.get(c, now), cores) for c, cores in node.calls.items())
+        for end, cores in ends:
+            need -= cores
+            if need <= 1e-9:
+                return max(0.0, end - now)
+        return float("inf")
+
+    def worth_waiting(self, req: CallRequest, cluster: Cluster) -> tuple[bool, float, float]:
+        """Whether to hold the call for room rather than run it now overcommitted:
+        only if some candidate is expected to have room within the wait budget. A
+        wait that ends in running on the same busy node anyway is pure loss.
+        Returns (wait?, budget s, expected room s)."""
+        budget = self.wait_budget_s(req, cluster)
+        now = time.monotonic()
+        room = min(self.room_in_s(n, req, now) for n in self.candidates(req, cluster))
+        return budget > 0 and room <= budget, budget, room
+
+    def wait_budget_s(self, req: CallRequest, cluster: Cluster) -> float:
+        """How long the call may wait for room: no longer than the slowdown it would
+        suffer running now at the best candidate (ski rental), capped."""
+        cands = self.candidates(req, cluster)
+        best = min(self.run_s(n, req) + self.transfer_s(n, req, cluster) for n in cands)
+        return max(0.0, min(self.max_wait_s, best - req.duration_s))
+
+
 def _reason(kind: str, fetch_s: float, req: SessionRequest) -> str:
     if not req.data:
         return f"{kind}_headroom"
@@ -423,12 +584,16 @@ def _reason(kind: str, fetch_s: float, req: SessionRequest) -> str:
 
 POLICIES = (
     "round_robin", "least_load", "central_fifo",
-    "regal", "regal_noadmit", "regal_nod1", "regal_sesscap", "regal_nodata",
+    "regal", "regal_noadmit", "regal_nod1", "regal_sesscap", "regal_nodata", "regal_calls",
 )  # fmt: skip
 
 
 def build_policy(
-    name: str, overcommit: float = 1.0, light_cores: float = 1.0, gpu_overcommit: float = 2.0
+    name: str,
+    overcommit: float = 1.0,
+    light_cores: float = 1.0,
+    gpu_overcommit: float = 2.0,
+    calls: CallPlacer | None = None,
 ) -> PlacementPolicy:
     if name == "round_robin":
         return RoundRobin(light_cores)
@@ -446,5 +611,6 @@ def build_policy(
             use_data=name != "regal_nodata",
             gpu_overcommit=gpu_overcommit,
             name=name,
+            calls=(calls or CallPlacer(overcommit)) if name == "regal_calls" else None,
         )
     raise ValueError(f"unknown policy {name!r}; choose from {POLICIES}")

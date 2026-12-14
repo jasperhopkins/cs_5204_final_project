@@ -22,6 +22,10 @@ Endpoints (JSON unless noted):
     GET    /v1/sandboxes/{id}/events     the sandbox's tool StepEvents (JSONL)
     GET    /v1/sandboxes/{id}/catalog    its tools/list catalog
     DELETE /v1/sandboxes/{id}            stop the proxy, remove the container
+    GET    /v1/sandboxes/{id}/manifest   files under cwd: {path: [size, mtime]}   (peers)
+    POST   /v1/sandboxes/{id}/pack       {paths} -> tar of those files under cwd   (peers)
+    PUT    /v1/sandboxes/{id}/tree       tar archive body, extracted under cwd      (peers)
+    POST   /v1/sandboxes/{id}/remove     {paths}: delete those files under cwd      (peers)
     GET    /v1/datasets                  datasets held here (pinned and staged)
     GET    /v1/datasets/{name}           one dataset, 404 if not held
     PUT    /v1/datasets/{name}           tar archive body: stage a dataset here
@@ -37,6 +41,14 @@ scheduler learns from these (:mod:`regal.tools.d1`).
 ``datasets: [name]`` gets each one mounted read-only at ``/data/<name>``. Pinned ones come
 from ``--dataset NAME=PATH``; others are staged by harnesses and cached up to
 ``--dataset-cache`` bytes.
+
+**Tool calls** (:mod:`regal.tools.offload`): with ``--scheduler URL``, a tool call D1
+predicts to be heavy is first put to the scheduler, which may hold it until there is CPU
+for it (call-level admission) or send it to a *satellite* of the sandbox on another node
+that holds the session's datasets, for sandboxes created with ``offload: true``. The
+working directory is copied over and back around such a call with the peer endpoints
+above. Every single-call MCP response carries ``x-regal-call-cpu-s``, the container CPU
+the call used, and ``x-regal-ran-on``, the tool node it ran on.
 
 With ``--cpuset``, every sandbox is pinned to those CPUs (``podman run --cpuset-cpus``),
 so several tool nodes on one host behave like separate nodes for CPU contention, and
@@ -76,16 +88,28 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+import httpx
 import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
+from regal.classify.profile import profile_key
 from regal.node.cgroup import container_cgroup
 from regal.tools.d1 import D1Tracker
 from regal.tools.datasets import NAME as DATASET_NAME
 from regal.tools.datasets import DatasetError, DatasetStore
+from regal.tools.offload import (
+    Decision,
+    Offloader,
+    OffloadUnavailable,
+    manifest,
+    merge_d1,
+    pack,
+    remove,
+    unpack,
+)
 
 DEFAULT_IMAGE = "docker.io/library/python:3.12-slim"
 LINE_LIMIT = 256 * 1024 * 1024  # same as the MCP proxy: tool results can be large
@@ -186,6 +210,8 @@ class SandboxSpec:
     env: dict[str, str] = field(default_factory=dict)
     interpreter: list[str] = field(default_factory=lambda: ["bash", "-lc"])
     datasets: list[str] = field(default_factory=list)  # mounted read-only at /data/<name>
+    # tool calls may run on other nodes; the session's state is under cwd (see offload)
+    offload: bool = False
 
     @classmethod
     def parse(cls, body: Any, policy: NodePolicy) -> SandboxSpec:
@@ -230,6 +256,7 @@ class SandboxSpec:
                                                for d in sets)):  # fmt: skip
             raise BadRequest("datasets must be a list of dataset names")
         spec.datasets = list(dict.fromkeys(sets))
+        spec.offload = bool(body.get("offload", False))
         return spec
 
 
@@ -270,6 +297,11 @@ class Sandbox:
         self.cpu_s = 0.0  # container CPU seconds, last read
         self.tool_s = 0.0  # wall seconds spent in tools/call requests
         self.closed: float | None = None  # wall time of DELETE
+        # calls run on other nodes (satellites): counts, transfer, and their usage
+        self.offloads = {"calls": 0, "push_bytes": 0, "pull_bytes": 0, "sync_s": 0.0,
+                         "satellites": 0, "fallbacks": 0}  # fmt: skip
+        self.remote_cpu_s = 0.0
+        self.remote_d1: dict[str, Any] | None = None
 
     def read_cpu(self) -> float:
         if self.cgroup is not None and (v := _cgroup_cpu_s(self.cgroup)) is not None:
@@ -386,7 +418,9 @@ class ToolNode:
         out_dir: Path,
         token: str | None = None,
         datasets: DatasetStore | None = None,
+        offload: Offloader | None = None,
     ) -> None:
+        self.offload = offload
         self.policy = policy
         self.proxy = proxy
         self.out_dir = out_dir
@@ -468,6 +502,10 @@ class ToolNode:
             return False
         self._closing[sid] = sbx
         try:
+            if self.offload is not None:
+                for used in await self.offload.close(sid):  # satellites go with it
+                    sbx.remote_cpu_s += float(used.get("cpu_s") or 0.0)
+                    sbx.remote_d1 = merge_d1(sbx.remote_d1, used.get("d1"))
             await sbx.close(self.policy.runtime)
         finally:
             # Same event-loop turn: the CPU moves from closing to retired at once.
@@ -479,6 +517,8 @@ class ToolNode:
             old = self.retired.popitem(last=False)[1]
             if not self._session_live(old.spec.session):
                 self.d1.forget(old.spec.session)
+                if self.offload is not None:
+                    self.offload.history.forget(old.spec.session)
         return True
 
     def _session_live(self, session: str) -> bool:
@@ -490,6 +530,11 @@ class ToolNode:
         out = sbx.info()
         out["datasets"] = sbx.spec.datasets
         out["d1"] = self.d1.session(sbx.spec.session)
+        if sbx.spec.offload:
+            # What the session used anywhere: here, and in its satellites once deleted.
+            out["cpu_s"] = round(sbx.cpu_s + sbx.remote_cpu_s, 3)
+            out["d1"] = merge_d1(out["d1"], sbx.remote_d1)
+            out["offloads"] = dict(sbx.offloads, sync_s=round(sbx.offloads["sync_s"], 3))
         if sbx.closed is None:
             out["inflight"] = self.d1.inflight(sbx.spec.session)
         return out
@@ -562,6 +607,8 @@ class ToolNode:
                 reaper.cancel()
                 sampler.cancel()
                 await self.shutdown()
+                if self.offload is not None:
+                    await self.offload.aclose()
                 d1_server.close()
                 shutil.rmtree(self._sock_dir, ignore_errors=True)
 
@@ -577,6 +624,10 @@ class ToolNode:
             Route("/v1/sandboxes/{sid}/events", self._events, methods=["GET"]),
             Route("/v1/sandboxes/{sid}/catalog", self._catalog, methods=["GET"]),
             Route("/v1/sandboxes/{sid}/mcp", self._mcp, methods=["GET", "POST", "DELETE"]),
+            Route("/v1/sandboxes/{sid}/manifest", self._manifest, methods=["GET"]),
+            Route("/v1/sandboxes/{sid}/pack", self._pack, methods=["POST"]),
+            Route("/v1/sandboxes/{sid}/tree", self._tree, methods=["PUT"]),
+            Route("/v1/sandboxes/{sid}/remove", self._remove, methods=["POST"]),
             Route("/v1/datasets", self._datasets, methods=["GET"]),
             Route("/v1/datasets/{name}", self._dataset, methods=["GET"]),
             Route("/v1/datasets/{name}", self._stage, methods=["PUT"]),
@@ -727,7 +778,12 @@ class ToolNode:
         msgs = payload if batch else [payload]
         if not msgs or not all(isinstance(m, dict) for m in msgs):
             return _rpc_error(None, -32600, "invalid request", status=400)
+        one_call = not batch and msgs[0].get("method") == "tools/call" and "id" in msgs[0]
+        # A call a home node forwarded here has been placed already: run it as it is.
+        if one_call and self.offload is not None and "x-regal-placed" not in request.headers:
+            return await self._placed_call(sbx, msgs[0])
 
+        cpu0 = sbx.read_cpu()
         results: list[asyncio.Future | dict] = []
         tool_calls = []
         try:
@@ -751,7 +807,155 @@ class ToolNode:
         except RuntimeError as e:  # the proxy died
             return _rpc_error(msgs[0].get("id"), -32603, str(e), status=502)
         headers = {"mcp-session-id": sbx.id}
+        if one_call:
+            headers["x-regal-call-cpu-s"] = f"{max(0.0, sbx.read_cpu() - cpu0):.4f}"
+            headers["x-regal-ran-on"] = self.proxy.node_id
         return JSONResponse(replies if batch else replies[0], headers=headers)
+
+    async def _placed_call(self, sbx: Sandbox, msg: dict[str, Any]) -> Response:
+        """One tools/call, run where the scheduler places it (see regal.tools.offload)."""
+        off = self.offload
+        assert off is not None
+        lock = off.lock(sbx.id) if sbx.spec.offload else contextlib.nullcontext()
+        async with lock:
+            pred = off.predict(sbx.spec.session, msg)
+            decision: Decision | None = None
+            home_m = None
+            if off.heavy(pred):
+                assert pred is not None
+                decision = await off.ask(sbx, pred, off.offloadable(sbx, msg))
+                if decision is not None and decision.tool_node:
+                    # Listed only now: most heavy calls stay home and never need it.
+                    with contextlib.suppress(RuntimeError, TimeoutError):
+                        home_m = await manifest(self.policy.runtime, sbx.container, sbx.spec.cwd)
+            ran_on, cpu, observed = self.proxy.node_id, None, {}
+            reply = None
+            t0 = time.monotonic()
+            try:
+                if decision is not None and decision.tool_node and home_m is None:
+                    sbx.offloads["fallbacks"] += 1
+                    observed = {"fallback": "could not list the working directory"}
+                elif decision is not None and decision.tool_node:
+                    assert home_m is not None
+                    try:
+                        reply, cpu, wall, sync = await off.run_remote(
+                            self, sbx, decision.tool_node, msg, home_m
+                        )
+                        ran_on = decision.tool_node
+                        sbx.offloads["calls"] += 1
+                        sbx.offloads["satellites"] += sync.created
+                        sbx.offloads["push_bytes"] += sync.push_bytes
+                        sbx.offloads["pull_bytes"] += sync.pull_bytes
+                        sbx.offloads["sync_s"] += sync.push_s + sync.pull_s
+                        observed = {"sync_s": round(sync.push_s + sync.pull_s, 3),
+                                    "sync_bytes": sync.push_bytes + sync.pull_bytes,
+                                    "created": sync.created}  # fmt: skip
+                    except OffloadUnavailable as e:
+                        print(f"[tool-node] running at home: {e}", file=sys.stderr, flush=True)
+                        sbx.offloads["fallbacks"] += 1
+                        observed = {"fallback": str(e)[:200]}
+                    except httpx.HTTPError as e:
+                        reply = _rpc_error_body(msg.get("id"), -32603, f"offloaded call: {e}")
+                        wall = time.monotonic() - t0
+                if reply is None:  # at home
+                    cpu0 = sbx.read_cpu()
+                    t0 = time.monotonic()
+                    try:
+                        fut = await sbx.send(msg)
+                    except BadRequest as e:
+                        return JSONResponse(_rpc_error_body(msg.get("id"), -32600, str(e)))
+                    except RuntimeError as e:  # the proxy died
+                        return _rpc_error(msg.get("id"), -32603, str(e), status=502)
+                    assert fut is not None
+                    try:
+                        reply = await fut
+                    except RuntimeError as e:
+                        return _rpc_error(msg.get("id"), -32603, str(e), status=502)
+                    wall = time.monotonic() - t0
+                    cpu = max(0.0, sbx.read_cpu() - cpu0)
+                sbx.tool_s += wall
+                sbx.last_used = time.monotonic()
+                if cpu is not None:  # this session's history of the command
+                    params = msg.get("params") or {}
+                    key = (
+                        pred.key
+                        if pred
+                        else profile_key(params.get("name"), params.get("arguments") or {})
+                    )
+                    off.history.record(sbx.spec.session, key, cpu, wall)
+                observed |= {"wall_s": round(wall, 3),
+                             "cpu_s": None if cpu is None else round(cpu, 3)}  # fmt: skip
+            finally:
+                if decision is not None:
+                    await off.done(decision, observed)
+        headers = {"mcp-session-id": sbx.id, "x-regal-ran-on": str(ran_on)}
+        if cpu is not None:
+            headers["x-regal-call-cpu-s"] = f"{cpu:.4f}"
+        return JSONResponse(reply, headers=headers)
+
+    # peers: keeping a satellite's working directory in step (regal.tools.offload)
+
+    async def _manifest(self, request: Request) -> Response:
+        sbx = self._sandbox(request)
+        if sbx is None:
+            return _not_found()
+        try:
+            m = await manifest(self.policy.runtime, sbx.container, sbx.spec.cwd)
+        except (RuntimeError, TimeoutError) as e:
+            return JSONResponse({"error": str(e)}, status_code=502)
+        sbx.last_used = time.monotonic()
+        return JSONResponse({"files": m, "bytes": sum(v[0] for v in m.values())})
+
+    async def _paths(self, request: Request) -> list[str]:
+        body = await _json(request)
+        paths = body.get("paths") if isinstance(body, dict) else None
+        if not (isinstance(paths, list) and all(isinstance(p, str) for p in paths)):
+            raise BadRequest("paths must be a list of strings")
+        return paths
+
+    async def _pack(self, request: Request) -> Response:
+        sbx = self._sandbox(request)
+        if sbx is None:
+            return _not_found()
+        try:
+            paths = await self._paths(request)
+            data = await pack(self.policy.runtime, sbx.container, sbx.spec.cwd, paths)
+        except BadRequest as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        except (RuntimeError, TimeoutError) as e:
+            return JSONResponse({"error": str(e)}, status_code=502)
+        sbx.last_used = time.monotonic()
+        return Response(data, media_type="application/x-tar")
+
+    async def _tree(self, request: Request) -> Response:
+        sbx = self._sandbox(request)
+        if sbx is None:
+            return _not_found()
+        body = bytearray()
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > self.policy.max_upload_bytes:
+                return JSONResponse({"error": "archive too large"}, status_code=413)
+        try:
+            await unpack(self.policy.runtime, sbx.container, sbx.spec.cwd, bytes(body))
+        except (RuntimeError, TimeoutError) as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        sbx.last_used = time.monotonic()
+        return Response(status_code=204)
+
+    async def _remove(self, request: Request) -> Response:
+        sbx = self._sandbox(request)
+        if sbx is None:
+            return _not_found()
+        try:
+            paths = await self._paths(request)
+            await remove(self.policy.runtime, sbx.container, sbx.spec.cwd, paths)
+        except BadRequest as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        except (RuntimeError, TimeoutError) as e:
+            return JSONResponse({"error": str(e)}, status_code=502)
+        sbx.last_used = time.monotonic()
+        return Response(status_code=204)
 
 
 class _BearerAuth:
@@ -819,6 +1023,14 @@ def main() -> None:
     g.add_argument("--bus", help="collector socket")
     g.add_argument("--node-agent", help="node agent socket")
     g.add_argument("--interval-ms", type=float, help="sampling interval")
+    g = ap.add_argument_group("call-level placement (regal_calls; see regal.tools.offload)")
+    g.add_argument("--scheduler", help="regal-scheduler URL: ask it where heavy calls run")
+    g.add_argument("--advertise", help="this tool node's URL as the scheduler's cluster file "
+                   "has it (default http://HOST:PORT)")  # fmt: skip
+    g.add_argument("--offload-min-cores", type=float, default=1.5,
+                   help="a call is heavy from this many predicted cores")  # fmt: skip
+    g.add_argument("--offload-min-s", type=float, default=0.5,
+                   help="... and this predicted duration (s)")  # fmt: skip
     args = ap.parse_args()
 
     if args.host not in ("127.0.0.1", "::1", "localhost") and not args.token:
@@ -856,7 +1068,19 @@ def main() -> None:
         )
     except (ValueError, DatasetError) as e:
         raise SystemExit(f"--dataset: {e}") from None
-    node = ToolNode(policy, proxy, args.out, token=args.token, datasets=datasets)
+    offload = None
+    if args.scheduler:
+        offload = Offloader(
+            args.scheduler,
+            args.advertise or f"http://{args.host}:{args.port}",
+            token=args.token,
+            profile=args.profile,
+            min_cores=args.offload_min_cores,
+            min_s=args.offload_min_s,
+            runtime=args.runtime,
+        )
+    node = ToolNode(policy, proxy, args.out, token=args.token, datasets=datasets,
+                    offload=offload)  # fmt: skip
     uvicorn.run(node.app(), host=args.host, port=args.port, log_level="warning")
 
 

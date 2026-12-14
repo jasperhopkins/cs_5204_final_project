@@ -415,3 +415,152 @@ uv run python scripts/place_bench.py --sessions 40 --rate 0.8 --seed $s $DATA --
    - For the report: D1 now *feeds* D2, but on this testbed its value is the labels themselves (per-workload regime and I/O mix), not better placement decisions. That stays the case until a workload shows otherwise.
 
 **Next:** seeds 1–2 for all three regimes; adaptive GPU overcommit; a short-step, harness-heavy workload to test whether D1's in-flight predictions earn their place; larger datasets (or a slower link) to size the data-locality effect.
+
+## 9. Step 4: tool-call-level admission and placement (`regal_calls`)
+
+**Branch:** `tool-call-placement` (from `promise-testing`, which is from `b9c5610`) · **Status:** implemented, uncommitted. Unit and Podman integration tests pass (152). No benchmark or live-agent runs yet.
+
+### 9.1 Why
+
+The scheduler places a session once, from its *average* demand. D1 already predicts each tool call at dispatch: approach C gives its cores and duration. But that prediction only raised a node's busy-core estimate for the *next session*. A ReAct session is bursty: a build alternates 4-core bursts with idle `ls`/`cat` steps and LLM turns. At session granularity, the scheduler can only reserve the average or the peak. At call granularity, a burst can wait for CPU (admission) or run where the CPU is (placement) exactly when it happens.
+
+### 9.2 The constraint: a session's state lives on its home node
+
+A tool call is not stateless. It reads and writes the session's files. So call placement keeps session placement and adds to it:
+
+- **Session placement (unchanged)** picks the *home* node (sandbox and files) and the inference worker (KV cache). GPU-side balancing is unchanged, as agreed: pinning plus cache-aware routing already handle it.
+- **Call placement** decides, for each call D1 predicts to be heavy, among three options:
+  - run it at home now;
+  - make it wait for CPU at home;
+  - run it in a **satellite** sandbox on another node.
+
+  A satellite has the same image, limits, environment and dataset mounts as the home sandbox. It is created the first time one of the session's calls goes to that node and is deleted with the home sandbox.
+- **Working directory sync.** Each call is a fresh `bash -lc`, so the only state that carries between calls is the filesystem. Before an offloaded call, the home tool node compares `find` manifests (path, size, mtime) of the sandbox's `cwd` with what the satellite last held. It ships only the changed files as a POSIX tar, which keeps sub-second mtimes, and deletes removed ones. After the call the same happens in reverse. A session's calls run one at a time (per-sandbox lock), so the two copies never change concurrently.
+- **Sandbox opt-in.** A sandbox takes part only if its creator sets `offload: true` (`run_mswea --offload`). That flag is the creator's promise that what later calls depend on lives under `cwd`.
+- **Calls that always stay home:**
+  - calls whose command installs or removes packages (`pip install`, `apt-get install`, …);
+  - calls that work in a directory outside `cwd`.
+- **Fallback.** If anything fails before the call is forwarded (satellite creation, push), the call runs at home.
+
+### 9.3 Data locality (D3b) at call granularity
+
+A call never moves data; the call moves to the data. A node is a candidate for a session's call only if it already **holds every dataset the session mounts**. Data that is only on its way (`incoming`) does not count. Staging hundreds of MB for one call of a few seconds never pays off, while the session-level rule (§8.2) still decides where data-heavy sessions live. The working-directory transfer is priced separately: changed bytes / `link_bps`.
+
+### 9.4 Decision rule (`CallPlacer`, `src/regal/sched/policy.py`)
+
+**Prediction (tool node).** The tool node predicts a call's cores *c* and idle-node duration *d* from:
+- this session's own history of the call's profile key (EWMA of container CPU s / wall s, and of wall s), which separates calls that approach C's shared key lumps together, such as `python -c` one-liners;
+- otherwise, the shared approach-C profile.
+
+A call is heavy at ≥ `--offload-min-cores` (1.5) and ≥ `--offload-min-s` (0.5 s). Only heavy calls ask the scheduler (`POST /v1/calls`, then `DELETE /v1/calls/{id}` when done). Light calls run at home and show up in D1's in-flight prediction.
+
+**Node load.** For node *n*:
+
+load(*n*) = max(Σ cores of calls the scheduler admitted there and not yet finished, D1 predicted in-flight cores)
+
+The ledger is exact and updated immediately; the 5 s measurement is used only without D1.
+
+**Expected completion time.** With *cap* the node's cores minus the inference reserve:
+
+est(*n*) = *d* · max(1, (load + *c*) / *cap*) + [*n* ≠ home] · (create_s if no satellite yet + sync overhead + changed bytes / `link_bps`)
+
+**Choice.**
+1. If home has room (load + *c* ≤ *cap* × overcommit), run at home.
+2. Otherwise, if a candidate with room beats home by `offload_margin` × *d*, offload to the best such candidate.
+3. Otherwise, **wait**, for at most min(est) − *d*. That is the slowdown the call would suffer running now; the same ski-rental rule as data. The wait is capped at `--max-call-wait-s`. Then run at the best candidate (`call_*_overcommit`).
+   - A call waits only if room is expected within that budget: the scheduler records each admitted call's expected end (admission + est), and a candidate has room once enough of its tracked calls are due to finish (`CallPlacer.room_in_s`). Otherwise the call runs now (`call_home_overcommit`); a wait that ends in running on the same busy node anyway is pure loss.
+
+**Transfer size.** The tool node does not list the working directory to ask: most heavy calls stay home, and a listing is a runtime exec (see §9.8). The request is sized from the listing taken at the last copy, so it misses changes made at home since; the copy itself lists afresh.
+
+Waiting calls are re-examined whenever a call or session ends and after every poll. A call that cannot run yet does not block calls with other homes or candidates.
+
+### 9.5 What the tool node and scheduler added
+
+**Tool node** (`src/regal/tools/offload.py`; `regal-tool-node --scheduler URL [--advertise URL]`):
+- new peer endpoints `GET .../manifest`, `POST .../pack`, `PUT .../tree`, `POST .../remove`, all executed inside the sandbox container;
+- response headers `x-regal-call-cpu-s` and `x-regal-ran-on`;
+- per-sandbox `offloads` (calls, satellites, bytes pushed and pulled, sync s, fallbacks);
+- a satellite's CPU and D1 summary are folded into the home sandbox's usage at delete, so demand learning sees the whole session.
+
+**Scheduler:**
+- policy `regal_calls`: `regal` plus call placement;
+- `GET /v1/cluster` `calls`, and Prometheus `regal_sched_calls_*`;
+- decision log events `call_queued`, `call_admit` and `call_done` (`call_done` records observed CPU and wall time against the prediction);
+- flags `--offload-margin`, `--satellite-create-s`, `--max-call-wait-s`.
+
+**Benchmark:** `place_bench.py --policies ...,regal_calls` starts tool nodes with `--scheduler` and creates sandboxes with `offload: true`. The report gets a "Tool calls placed by the scheduler" section (reasons, offloaded calls, sync time).
+
+### 9.6 Verification so far
+
+- Unit tests (`tests/test_scheduler.py`):
+  - home first;
+  - the move must pay for satellite creation and for the bytes;
+  - data must already be held;
+  - the ledger beats the stale measurement;
+  - waiting calls are released in order;
+  - the ski-rental budget;
+  - no wait when the tracked calls won't free room within the budget;
+  - other policies leave calls untracked;
+  - the HTTP API.
+- Podman (`tests/test_tool_node.py`): a call offloaded to a second tool node.
+  - The call runs in the satellite.
+  - New and deleted files come back.
+  - A later home edit ships alone (the request's estimate, from the last copy, is 0 bytes; the copy sends the 4 changed bytes).
+  - The satellite is deleted with the session, and its D1 steps and CPU are counted at home.
+- End to end with the real scheduler and two real 2-core tool nodes: while one session's 2-core burst fills node a, another session's burst on a is placed on idle node b.
+
+### 9.7 Limits and open questions
+
+- **The state contract is the main limitation.** Writes outside `cwd` made by offloaded calls are lost, for example to `/tmp`, or by a build that installs into site-packages without `pip install`. Sessions opt in for this reason. A safer variant would snapshot the container's writable layer (`podman diff`) instead of `cwd` only.
+- The first call of a kind in a session has no session history. It uses the shared profile, whose `bash:python -c` key mixes 1-core and 4-core one-liners.
+- Satellite creation (~1–2 s: `podman run` plus proxy start) makes offload worthwhile only for calls of a few seconds or more on a saturated home. Pre-creating satellites on idle nodes for sessions that are heavy (by demand class) would remove that cost.
+- Calls on a busy node overrun their idle-node prediction, so the expected-end ledger is optimistic: tracked calls look "due now" and the waiting call holds for its whole budget. §9.8 measures the effect.
+
+### 9.8 Results (`place_bench.py`, 40 sessions, seeds 0–2)
+
+Three settings from `docs/mvp-status.md` §2 (`scripts/promise_sweep.sh` flags): CPU-overloaded (`cpu09`), short spiky bursts (`spiky14`), data-heavy on a 0.25 Gb/s link (`dataslow`). Median over seeds of each seed's value (range in brackets). Baselines: `traces/sweep-calls/`. `regal_calls` v1 is the first implementation (same directory). v2 adds the two fixes in §9.4 (`traces/sweep-calls-v2/`). "no wait" is v2 with `--max-call-wait-s 0` (`traces/sweep-calls-nowait/`).
+
+| Setting | Policy | Session P50 | Session P90 | Burst P90 |
+|---|---|---|---|---|
+| cpu09 | `least_load` | 23.2 (22.6–23.5) | 34.7 | 6.31 |
+| | `regal` | 22.4 (21.1–23.8) | 35.2 | 4.78 |
+| | `regal_calls` v1 | 25.2 (24.2–26.3) | 35.5 | 5.86 |
+| | `regal_calls` v2 | 23.1 (21.3–26.2) | 35.4 | 5.73 |
+| | `regal_calls` no wait | 22.2 (21.4–22.8) | 37.5 | 5.37 |
+| spiky14 | `least_load` | 18.3 | 36.3 | 1.12 |
+| | `regal` | 18.5 | 36.4 | 1.26 |
+| | `regal_calls` v1 | 21.9 (19.5–23.4) | 37.9 | 2.22 |
+| | `regal_calls` v2 | 18.8 (16.8–20.9) | 36.5 | 1.40 |
+| | `regal_calls` no wait | 19.4 (16.7–22.1) | 36.7 | 1.25 |
+| dataslow | `least_load` | 71.5 | 95.2 | 1.69 |
+| | `regal` | 55.3 | 87.0 | 1.98 |
+| | `regal_calls` v1 | 54.2 | 85.4 | 2.05 |
+| | `regal_calls` v2 | 56.1 | 83.4 | 1.87 |
+
+All times are in seconds.
+
+The runs above shared the host with an unrelated GPU benchmark, and v2 and "no wait" ran after their baselines, not alongside them. A clean rerun on an otherwise idle host, with all three policies back to back for each seed (`traces/sweep-calls-clean/`), gives the same picture:
+
+| Setting | Policy | Session P50 | Session P90 | Burst P90 | Light-call P90 (ms) |
+|---|---|---|---|---|---|
+| cpu09 | `least_load` | 22.5 (20.2–25.7) | 35.8 | 6.37 | 230 |
+| | `regal` | 21.2 (20.2–22.0) | 34.2 | 5.03 | 232 |
+| | `regal_calls` v2 | 22.8 (21.7–24.5) | 34.3 | 5.93 | 270 |
+| spiky14 | `least_load` | 18.4 (17.1–21.0) | 36.1 | 1.19 | 440 |
+| | `regal` | 19.1 (16.3–21.6) | 35.6 | 1.35 | 432 |
+| | `regal_calls` v2 | 18.6 (16.4–21.1) | 36.1 | 1.40 | 463 |
+
+Light-call P90 is over `ls`, `echo` and `cat`, in milliseconds. In the clean run, 24 calls moved over the 3 cpu09 seeds and none in spiky14.
+
+**What the runs show:**
+
+- **v1 was slower than `regal`.** It listed the working directory before every heavy call, even though about 90% of them stayed home. Each listing is one more `podman exec`, and every bash call is one too, so they contend on the host. Light calls (`ls`, `echo`) slowed down on every node, idle ones included: spiky P90 900 ms against 382 ms under `regal`. v2 asks first and lists only for an offload, and light calls are back to 397 ms.
+- **Waiting does not pay.**
+  - v2's room check barely changed total waiting: 129 s against 130 s over all runs, because overrunning calls keep room looking imminent (§9.7).
+  - Turning waiting off ties `regal` at P50 and is worse at P90 in cpu09.
+  - On a node whose CPU is shared among its calls, holding one call back speeds the others up by about as much, so the totals barely change.
+- **Offloads are rare.** 20 calls moved in 9 v2 runs and 15 in 6 no-wait runs, about 0.2 s of copying each. With 4 nodes all carrying sessions there is seldom an idle node. The cost model adds ~2 s to create a satellite, against bursts of 1–3 s.
+- **Data locality held.** No call moved off its data. In `dataslow` both `regal` and `regal_calls` kept all scan sessions on nodes holding their dataset; one v1 seed staged a dataset once, at session placement; calls never moved data.
+- **Net result:** call-level placement ties session-level `regal` here and does not beat it. These runs give no case for making `regal_calls` the default policy. It would pay off where calls are long relative to satellite creation, and with idle capacity next to a saturated home:
+  - pre-created satellites (§9.7);
+  - or heterogeneous nodes, where an idle CPU-heavy node sits next to a busy GPU node.

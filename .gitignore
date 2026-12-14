@@ -5,3 +5,13 @@ __pycache__/
 .ruff_cache/
 traces/
 *.jsonl
+
+# LaTeX build output
+paper/*.aux
+paper/*.log
+paper/*.bbl
+paper/*.blg
+paper/*.out
+paper/main.pdf
+# not yet rebuilt with the final text
+paper/REGAL.pdf

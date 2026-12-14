@@ -1,0 +1,177 @@
+% =====================================================================
+% Appendix: technical setup and reproduction. Not part of the 5-page body.
+% =====================================================================
+\section*{Appendix}
+\addcontentsline{toc}{section}{Appendix}
+\setcounter{section}{0}
+\renewcommand{\thesection}{\Alph{section}}
+
+\makeatletter\renewcommand{\verbatim@font}{\ttfamily\small}\makeatother
+\noindent This appendix records how to set up a machine, run each part of \sys{} and reproduce the numbers in the paper. All code, scripts and documents are in the repository at \url{https://github.com/jasperhopkins/cs_5204_final_project}; paths below are relative to its root. Raw results are written to \code{traces/}, which is not under version control.
+
+\section{Hardware and Software}
+
+\begin{table}[H]
+  \centering\small
+  \begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}X@{}}
+    \toprule
+    Item & Value \\
+    \midrule
+    Machine & One laptop, Fedora-based (Nobara), Linux 7.x \\
+    CPU & Intel Core Ultra 9 275HX, 24 cores (P-cores 0--7, E-cores 8--23) \\
+    GPU & NVIDIA RTX 5070 Ti, 12\,GB \\
+    Storage & NVMe, btrfs with zstd compression (matters for I/O tests; see Section~\ref{sec:lessons}) \\
+    Language & Python 3.12, dependencies locked with \code{uv} (\code{uv.lock}) \\
+    Sandboxes & Rootless Podman, cgroup v2 with delegation to the user \\
+    Inference & vLLM 0.30.0 (torch 2.13, CUDA 13.0) in Podman, image pinned by digest \\
+    Model & \code{Qwen/Qwen2.5-Coder-7B-Instruct-AWQ}, max length 16384, GPU memory utilization 0.85 \\
+    GPU access & NVIDIA driver and NVIDIA Container Toolkit CDI spec (\code{nvidia-ctk cdi list}) \\
+    Agent & mini-SWE-agent $\geq$ 2.4.6, MCP SDK $\geq$ 2.2 \\
+    Kubernetes & Manifests only (\code{kind}/\code{k3s}/\code{kubectl} not installed on the test machine) \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\noindent\textbf{Safety rules.} Agent-generated code never runs on the host; it runs in rootless Podman with \code{-{}-network=none} unless network access is explicitly allowed. Anything that needs root (eBPF, package installs, the NVIDIA toolkit) is done by a person, not by scripts.
+
+\section{Testbed}
+\label{app:testbed}
+
+The placement experiments (Sections~\ref{sec:sched}--\ref{sec:loc}) run all four nodes on the machine above; Section~\ref{sec:emu} describes the emulation and Section~\ref{sec:validity} its limits. Each node is a set of 4 cores that no other node uses: \code{gpu0} on cores 8--11, \code{gpu1} on 12--15, \code{cpu0} on 16--19 and \code{cpu1} on 20--23. The control plane (router, scheduler, proxies, collector) runs on cores 0--7. Every node runs its own tool node with \code{-{}-cpuset}, so CPU contention between tools is real.
+
+The two GPU nodes run \code{regal-mock-llm} in engine mode (\code{-{}-host-cpu-ms N -{}-cpuset CPUS}) instead of vLLM: for each engine step it burns real host CPU on its node's cores and then sleeps for the GPU part of the step. It models decode slots and a prefix cache, so admission and KV routing can be exercised without real GPUs, since one 12\,GB GPU could not host several real workers. Section~\ref{sec:validity} discusses where this model differs from a real engine. LLM calls go through \code{regal-router}. Datasets are random bytes (so btrfs cannot compress them), and dataset uploads are paced to a fixed link speed (\code{-{}-link-gbps}). The routing benchmark (Section~\ref{sec:loc}) uses three such workers.
+
+\section{Installation and Checks}
+
+\begin{verbatim}
+uv sync                    # core: httpx, starlette, uvicorn (+ dev tools: pytest, ruff)
+uv sync --extra gpu        # + nvidia-ml-py for read-only GPU sampling
+uv sync --all-extras       # + MCP SDK and mini-SWE-agent (needed for any agent run)
+
+uv run pytest                                  # 153 tests; some need Podman
+uv run ruff check . && uv run ruff format .    # lint and format
+uv run python scripts/mock_deploy.py           # full stack, scripted LLM; exit 0 = all checks pass
+\end{verbatim}
+
+\noindent The mock deployment starts every component as its own process, runs real mini-SWE-agent sessions in real Podman sandboxes, and checks relay correctness, timestamp order, classifier accuracy, event delivery, node-agent counts, bandwidth class and cleanup (no leftover containers, no tracebacks). Options: \code{-{}-sequential N}, \code{-{}-parallel N}, \code{-{}-tool-node}, \code{-{}-scheduler}. Its report is written to \code{traces/mock-*/report.txt}.
+
+\section{Running the System}
+
+\subsection{Real inference on one node}
+\label{app:realrun}
+
+\begin{verbatim}
+scripts/vllm.sh up                 # vLLM OpenAI server in Podman on 127.0.0.1:8000
+uv run regal-llm-proxy --upstream http://127.0.0.1:8000 --events traces/llm_events.jsonl &
+uv run regal-collector --socket traces/regal.sock --out traces/merged.jsonl &
+uv run regal-node-agent --port 9100 --socket traces/node.sock &
+uv run python -m regal.harness.run_mswea --task-dir tasks/toy_primes --session S --repeat 8
+\end{verbatim}
+
+\noindent vLLM always runs with the flags below. On Fedora, \code{-{}-security-opt=label=disable} is also needed for CDI GPU access. The first start downloads the model and can take up to 15 minutes. Each session writes \code{traces/<session>/} with tool events, the tool catalog, the trajectory and \code{result.json} (whether the task was solved).
+\begin{verbatim}
+--enable-prefix-caching  --enable-prompt-tokens-details  --enable-auto-tool-choice
+\end{verbatim}
+
+\subsection{Cluster mode}
+
+\begin{verbatim}
+# on every node
+regal-node-agent --socket /run/regal/node.sock
+regal-tool-node --host 0.0.0.0 --port 9200 --token $T --node-agent /run/regal/node.sock \
+                --cpuset 8-11 [--dataset NAME=PATH] [--dataset-cache 20g]
+# on the control node
+regal-router --worker http://gpu0:8000 --worker http://gpu1:8000 --policy session --port 8080
+regal-scheduler --cluster cluster.json --policy regal --port 9300 --router http://ctl:8080
+regal-llm-proxy --upstream http://ctl:8080 --forward-session
+# harness
+REGAL_TOOL_NODE_TOKEN=$T uv run python -m regal.harness.run_mswea \
+    --scheduler http://ctl:9300 --workload build --llm-proxy http://ctl:9000/v1 \
+    [--data NAME=ARCHIVE.tar]
+\end{verbatim}
+
+\noindent Example \code{cluster.json}:
+\begin{verbatim}
+{"worker_max_sessions": 6, "worker_slots": 4, "worker_tpot_ms": 20, "worker_prefill_ms_per_1k": 50,
+ "router": "http://10.0.0.1:8080", "link_bps": 125000000,
+ "nodes": [
+   {"name": "gpu0", "class": "gpu", "tool_node": "http://10.0.0.1:9200",
+    "workers": ["http://10.0.0.1:8000"], "reserve_cores": 1},
+   {"name": "cpu0", "class": "cpu", "tool_node": "http://10.0.0.2:9200"}]}
+\end{verbatim}
+
+\section{Components}
+
+\begin{table}[H]
+  \centering\small
+  \begin{tabularx}{\textwidth}{@{}ll>{\raggedright\arraybackslash}X@{}}
+    \toprule
+    Command & Default port & Role \\
+    \midrule
+    \code{regal-llm-proxy}   & 9000 & OpenAI-compatible relay; records tokens, cache hits, worker; emits LLM step events \\
+    \code{regal-mcp-proxy}   & stdio & MCP relay; samples the sandbox cgroup every 20\,ms; predicts at dispatch, labels after return \\
+    \code{regal-collector}   & Unix socket & Merges LLM and tool events per session; runs the next-step $n$-gram model \\
+    \code{regal-node-agent}  & 9100 & Node CPU, memory, PSI, disk and NIC metrics; in-flight tool calls by predicted class \\
+    \code{regal-router}      & 8080 & Inference router: \code{round\_robin}, \code{least\_load}, \code{session}, \code{cache\_aware}; honours \code{x-regal-pin} \\
+    \code{regal-tool-node}   & 9200 & Remote sandboxes over MCP Streamable HTTP; sandbox policy; datasets; \code{GET /v1/node} \\
+    \code{regal-scheduler}   & 9300 & Admission queues, demand learning, placement; \code{POST/DELETE /v1/sessions} \\
+    \code{regal-mock-llm}    & --   & Scripted vLLM stand-in with decode slots, prefix cache and real host CPU per engine step \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\section{Parameters Used in the Paper}
+
+\begin{table}[H]
+  \centering\small
+  \begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}X@{}}
+    \toprule
+    Parameter & Value \\
+    \midrule
+    Sampling interval & 20\,ms (cgroup \code{cpu.stat}, \code{io.stat}, \code{io.pressure}; \code{/proc} of member processes) \\
+    Regime thresholds & CPU ratio $\geq 0.5$: \code{CPU\_TOOL}; $\leq 0.2$: \code{IO\_TOOL}; in between, runnable-thread fraction $\geq 50\%$ \\
+    Bandwidth class & bulk if $\geq 16$\,MiB moved at $\geq 4$\,MiB/s; \code{net} wins over \code{disk} \\
+    Command profiles & EWMA $\alpha = 0.3$; trusted after 2 observations; shared through a \code{flock}ed append-only log \\
+    Sequence model & $n$-gram of order 4 (two tool steps back) with backoff \\
+    Scheduler & CPU overcommit 1.0; heavy if intensity $\geq 1.0$ core; prior 1.0 core; GPU overcommit 1.4 or 2.0 \\
+    Data & ski-rental wait capped by fetch time; data in flight counts as held for up to 120\,s \\
+    Router (\code{cache\_aware}) & imbalance if max $-$ min $> 4$ and max $>$ ratio $\times$ min; otherwise longest cached prefix above threshold \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\section{Reproducing the Experiments}
+
+\begin{table}[H]
+  \centering\small
+  \begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}X@{}}
+    \toprule
+    Result & Command \\
+    \midrule
+    Fig.~\ref{fig:split}, Table~\ref{tab:acc} & real runs as in Appendix~\ref{app:realrun}, then \code{python -m regal.analysis.batch -{}-prefix S} and \code{python -m regal.analysis.predict\_eval -{}-prefix S} \\
+    One session's timeline & \code{python -m regal.analysis.timeline -{}-session S traces/llm\_events.jsonl traces/S/tool\_events.jsonl} \\
+    KV routing (\S\ref{sec:loc}) & \code{python scripts/route\_bench.py -{}-workers 3 -{}-sessions 24 -{}-rate 0.5 -{}-seed 0} \\
+    Placement (Fig.~\ref{fig:results}, \S\ref{sec:sched}--\ref{sec:loc}) & \code{python scripts/place\_bench.py -{}-sessions 40 -{}-rate 0.8 -{}-seed 0 [-{}-policies ...] [-{}-mix ...]} \\
+    Multi-seed sweep & \code{SEEDS="0 1 2" scripts/promise\_sweep.sh} (about 1 hour per seed), then \code{python scripts/place\_summary.py traces/sweep-promise} \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\noindent The placement benchmark uses the core layout in Appendix~\ref{app:testbed}, so it needs at least 24 cores. Run every policy against the same seed back to back on an otherwise idle machine.
+
+\begin{verbatim}
+src/regal/
+  events.py sessions.py sinks.py collector.py     step-event schema, event bus, collector
+  proxy/     llm_proxy.py mcp_proxy.py            the two interception proxies
+  node/      procfs.py cgroup.py sampler.py ...   /proc and cgroup readers, node agent
+  classify/  rules.py join.py profile.py ...      the four predictors
+  harness/   mswea_env.py run_mswea.py ...        mini-SWE-agent integration, mock LLM
+  router/    radix.py policy.py gateway.py ...    inference router
+  tools/     bash_server.py node.py ...           tool node, sandboxes, datasets, offload
+  sched/     cluster.py policy.py service.py      scheduler
+  analysis/  timeline.py batch.py ...             reports
+scripts/      vllm.sh mock_deploy.py route_bench.py place_bench.py k8s.sh ...
+tasks/        toy_primes/: the agent task
+deploy/       Containerfile and Kubernetes manifests (kustomize base + mock/gpu overlays)
+tests/        153 tests
+\end{verbatim}

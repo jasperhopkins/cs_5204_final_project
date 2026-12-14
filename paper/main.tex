@@ -1,0 +1,405 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+% ---------------------------------------------------------------- packages
+\usepackage[letterpaper,margin=0.75in,columnsep=0.25in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{mathptmx}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{float}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage[font=small,labelfont=bf,skip=4pt]{caption}
+\usepackage{titlesec}
+\usepackage{tikz}
+\usetikzlibrary{positioning,calc,decorations.pathreplacing}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=vtmaroon,citecolor=vtmaroon,urlcolor=vtmaroon]{hyperref}
+
+% ---------------------------------------------------------------- style
+\definecolor{vtmaroon}{HTML}{861F41}
+\definecolor{vtorange}{HTML}{E5751F}
+
+\titleformat{\section}{\normalsize\bfseries}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\small\bfseries}{\thesubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{8pt plus 2pt minus 2pt}{3pt}
+\titlespacing*{\subsection}{0pt}{5pt plus 2pt minus 1pt}{2pt}
+\setlist{leftmargin=1.1em, itemsep=1pt, topsep=2pt, parsep=0pt}
+\renewcommand{\topfraction}{0.85}
+\renewcommand{\bottomfraction}{0.6}
+\renewcommand{\textfraction}{0.1}
+\renewcommand{\floatpagefraction}{0.8}
+\renewcommand{\dbltopfraction}{0.85}
+\setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\floatsep}{6pt plus 2pt minus 2pt}
+\setlength{\dbltextfloatsep}{8pt plus 2pt minus 2pt}
+
+\newcommand{\sys}{\textsc{Regal}}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\lesson}[1]{\par\smallskip\noindent\textbf{#1}\quad}
+
+% ---------------------------------------------------------------- title
+\title{\vspace{-0.6cm}\textbf{\Large REGAL: Regime-Aware Scheduling of Agentic LLM Workloads\\on a Heterogeneous Cluster}}
+\author{%
+  Jasper Hopkins \quad Zachary Babka \quad Michael Esser \quad Syed Sadain Haider Shah\\[2pt]
+  \normalsize Department of Computer Science, Virginia Tech, Blacksburg, VA\\[1pt]
+  \normalsize CS 5204: Operating Systems \textperiodcentered\ Final Project Report \textperiodcentered\ Fall 2026\\[1pt]
+  \normalsize Code: \url{https://github.com/jasperhopkins/cs_5204_final_project}
+}
+\date{\vspace{-0.9cm}}
+
+\begin{document}
+\maketitle
+
+% =====================================================================
+\begin{abstract}
+\noindent AI agents alternate between thinking on a GPU and running tools on CPUs, disks and the network. Earlier work showed that on a single machine the tool side can dominate, and that keeping the two kinds of work in separate queues helps. We asked what changes on a small cluster, where the scheduler must also decide where each agent runs: near its cached conversation, near free CPU cores, and near its data. We built \sys{}, which watches unmodified agents at the two protocols they already use (the OpenAI API for the model and MCP for tools), labels every step as GPU, CPU or I/O work, learns how much of each resource every kind of agent needs, and uses that to decide when and where each agent session starts. On a four-node cluster emulated on one 24-core machine with simulated GPU workers, \sys{} made the median session 36\% faster when the GPUs were the bottleneck (one seed), made slow tool calls 21--37\% faster when the CPUs were overloaded, and ran every data-heavy session next to its data. We describe the emulation in detail and say which results we expect to hold on real machines. Data and cache locality and the CPU-side gains rest on mechanisms the emulation reproduces faithfully. The size of the GPU-side gain depends on our model of the inference engine. Our main lessons: tool calls vary widely but their commands predict them, the state a session builds up is what should be placed, and a good prediction only helps when a resource is actually full.
+\end{abstract}
+
+\begin{figure*}[t]
+  \centering
+  \resizebox{\textwidth}{!}{\input{figures/architecture.tex}}
+  \caption{\sys{} architecture. Solid arrows are the data path, dashed arrows are the control path (one admission and one release per session), dotted arrows carry observations. The harness is unchanged; it talks to two proxies instead of the model server and the tool server.}
+  \label{fig:arch}
+\end{figure*}
+
+% =====================================================================
+\section{Introduction}
+
+An AI agent works in a loop (Figure~\ref{fig:loop}). The language model reads the conversation and decides what to do next. A harness carries out that action, usually a shell command in a sandbox, and adds the output to the conversation. Then the model thinks again~\cite{yao2023react,yang2024sweagent}. The two halves of this loop need very different hardware. Thinking runs on a GPU. Acting runs on CPU cores, disks and the network, and can be as cheap as \code{ls} or as expensive as a full test suite.
+
+\begin{figure}[!tb]
+  \centering
+  \input{figures/agentloop.tex}
+  \caption{The agent loop. Each turn alternates GPU work (thinking) with CPU, disk or network work (acting), and each turn sends a longer prompt.}
+  \label{fig:loop}
+\end{figure}
+
+Raj et al.~\cite{raj2026cpu} measured this loop on a single server and found that tool work on the CPU can take up to 88\% of the total time. They kept CPU and GPU requests in separate queues so neither waits behind the other, and sized tool batches to the number of cores. On one machine this gave up to 2.5$\times$ lower latency for the request type that would otherwise wait.
+
+Our project asks what happens when agents run on a small cluster instead of one machine. The scheduler then has to decide \emph{where} each agent runs: which GPU already holds its conversation in cache, which machine has free CPU cores for its tools, and which machine already has the data it needs. It also does not know in advance whether an agent will be heavy on the GPU or on the CPU. It has to find out by watching. These are familiar OS questions. Sorting jobs into CPU-bound and I/O-bound by watching them is what a multi-level feedback queue does~\cite{ostep}, and holding new work back when a resource is full is admission control. Figure~\ref{fig:cluster} shows the difference between the two settings.
+
+\begin{figure}[!tb]
+  \centering
+  \input{figures/cluster.tex}
+  \caption{On one machine the scheduler only decides \emph{when} work runs. On a cluster it also decides \emph{where}: near the session's cache, near free cores, near its data.}
+  \label{fig:cluster}
+\end{figure}
+
+
+We built \sys{} to answer them. It has four parts:
+\begin{itemize}
+  \item \textbf{D1, a classifier} that labels every agent step as GPU inference, CPU tool or I/O tool, without changing the agent.
+  \item \textbf{D2, a scheduler} that learns how much CPU and GPU each kind of agent uses, and starts a new agent only when there is room for it.
+  \item \textbf{D3a, a router} that sends each agent back to the GPU that already caches its conversation.
+  \item \textbf{D3b, tool nodes} that hold datasets, so agents can run next to their data.
+\end{itemize}
+Section~\ref{sec:lessons} describes what we learned along the way, which we see as the main result of the project.
+
+% =====================================================================
+\section{Background and Related Work}
+
+\textbf{Agent harnesses.} We use mini-SWE-agent~\cite{miniswe}, a small harness from the SWE-agent project~\cite{yang2024sweagent} with a single bash tool. Harnesses talk to models through the OpenAI chat API, and more and more of them talk to tools through the Model Context Protocol (MCP)~\cite{mcp}. Since almost every harness uses these two protocols, they are a good place to watch an agent without changing it.
+
+\textbf{LLM serving.} vLLM~\cite{kwon2023vllm} stores the KV cache in pages and can reuse the cached start of a prompt. SGLang~\cite{zheng2024sglang} routes requests to the worker most likely to hold their prompt prefix, and DistServe~\cite{zhong2024distserve} splits prompt processing and token generation across GPUs. InferCept~\cite{abhyankar2024infercept} and Autellix~\cite{luo2025autellix} schedule whole agents, but inside the inference engine. \sys{} stays outside the engine and schedules both halves of the loop.
+
+\textbf{Cluster scheduling.} Borg~\cite{verma2015borg} and Kubernetes place long-running jobs that declare their resource needs. Agent steps last 0.1--10\,s, shorter than starting a pod, and declare nothing, so we use Kubernetes only to run \sys{}'s own services.
+
+% =====================================================================
+\section{Design}
+
+We followed three rules. The agent stays unchanged: \sys{} sits in front of it as two proxies, one for model calls and one for tool calls. We reuse existing tools (vLLM for inference, rootless Podman~\cite{podman} for sandboxes) instead of building new ones. And the scheduler stays out of the way: it is asked once when an agent session starts and once when it ends, never on every call. We place whole sessions rather than single calls because the expensive state, the cached conversation on a GPU, the files in a sandbox and any dataset, belongs to the session. Figure~\ref{fig:arch} shows the components and Figure~\ref{fig:life} the life of one session.
+
+\begin{figure*}[t]
+  \centering
+  \resizebox{\textwidth}{!}{\input{figures/lifecycle.tex}}
+  \caption{The life of one agent session. The scheduler is involved only at the start (steps 1--3) and the end (step 6); steps 4 and 5 repeat every turn without it.}
+  \label{fig:life}
+\end{figure*}
+
+\subsection{Watching agent steps (D1)}
+
+The \textbf{LLM proxy} forwards model calls and records tokens, cache hits and which GPU served the call. The \textbf{MCP proxy} forwards tool calls unchanged. While a tool runs, it reads the sandbox's CPU and I/O counters from its cgroup~\cite{cgroupv2} every 20\,ms. It measures the harness's own overhead separately, because starting each command costs 40--70\,ms of CPU that is not the tool's work.
+
+Each tool call then goes through the cycle in Figure~\ref{fig:classifier}. Before it runs, we \emph{predict} its type. Simple rules handle model calls. For shell commands we keep a history per command: \code{cd /work \&\& python -m unittest -v} is reduced to \code{python -m unittest}, and its past runtime, CPU use and bytes moved predict the next run. After the call, we \emph{label} it from what we measured: mostly computing means \code{CPU\_TOOL}, mostly waiting means \code{IO\_TOOL}. The label updates the history and a small next-step model that guesses the agent's next tool call. A second label says whether the call moved a lot of data to disk or network, because CPU use alone can mislead: a large disk copy can still look CPU-bound.
+
+\begin{figure}[!tb]
+  \centering
+  \input{figures/classifier.tex}
+  \caption{The classifier cycle for each tool call. Predictions are made before the call runs, so the scheduler can use them.}
+  \label{fig:classifier}
+\end{figure}
+
+\subsection{Admitting and placing sessions (D2)}
+
+When a session ends, the scheduler reads how much CPU and GPU time it used and updates an average for its workload type (for example \emph{build} or \emph{chat}). Two numbers matter. The first is how many CPU cores the session uses while its tools run; one core or more makes it \emph{heavy}. The second is how much of a GPU decode slot it keeps busy, estimated from its token counts: about 0.9 for a chat session and 0.1--0.4 for a build. Until a workload has history, the scheduler assumes the worst (heavy).
+
+A new session starts only when both sides have room: a GPU worker with spare decode slots and a node with spare CPU cores. Otherwise it waits. Heavy and light sessions wait in separate queues, so a waiting build never blocks a chat. Among nodes with room, the scheduler prefers the one that already holds the session's data, then the one with the most free cores. If the data sits on a busy node, it waits for that node, but never longer than copying the data would take (the classic ski-rental rule~\cite{karlin1988ski}). Figure~\ref{fig:admit} summarizes the decision.
+
+\begin{figure}[!tb]
+  \centering
+  \input{figures/admission.tex}
+  \caption{How the scheduler starts a new session. A session that does not fit waits in its own queue and is retried when another session ends.}
+  \label{fig:admit}
+\end{figure}
+
+
+\subsection{Routing and tool nodes (D3a, D3b)}
+
+Every turn resends the whole conversation, slightly longer each time. If the turn reaches the GPU that served the previous one, most of the prompt is already cached and does not need to be processed again. The router therefore keeps each session on its pinned worker (Figure~\ref{fig:kv}). A \textbf{tool node} runs sandboxes for agents on other machines. It decides the sandbox rules itself (no network by default, CPU and memory limits, approved images only), keeps datasets in a size-limited cache, and reports its free cores and held datasets to the scheduler.
+
+\begin{figure}[!tb]
+  \centering
+  \input{figures/kvroute.tex}
+  \caption{Three turns of one session. With round robin, a turn that lands on a different GPU must process its whole prompt again. Sending every turn to the same GPU reuses the cached part.}
+  \label{fig:kv}
+\end{figure}
+
+\textbf{Implementation.} \sys{} is written in Python 3.12 as a set of asynchronous HTTP services (Starlette, uvicorn, httpx). Inference uses vLLM with prefix caching, serving Qwen2.5-Coder-7B-Instruct (AWQ)~\cite{qwen25coder} on an NVIDIA RTX 5070 Ti (12\,GB) with a 24-core Intel Core Ultra 9 275HX. Sandboxes are rootless Podman containers with cgroup v2, tools are served with the official MCP SDK, and GPU use is read through NVML.
+
+% =====================================================================
+\section{Evaluation}
+
+\textbf{Setup.} We test the classifier on real agent runs: mini-SWE-agent with vLLM on our GPU, fixing a small Python module until its tests pass. We test scheduling and routing on a four-node cluster \emph{emulated} on the same machine, with simulated GPU workers and scripted agent sessions. Two of the four nodes run an inference worker and two do not. Section~\ref{sec:emu} describes the emulation, and Section~\ref{sec:validity} discusses which results we expect to carry over to real machines. Sessions arrive at random from five types: \emph{build} (heavy CPU bursts), \emph{debug} (light bursts), \emph{chat} (long replies, trivial tools), \emph{scan} (reads a dataset stored on one node) and \emph{spiky}. Each policy gets the same 40 arrivals on freshly started services, and latency includes time spent waiting to start. Figures show seed 0; where we ran three seeds, we say so and give those numbers. We compare \sys{} with \code{least\_load} (pick the least busy node), \code{central\_fifo} (one shared queue with a session limit) and \code{regal\_sesscap}, our own design but counting sessions per GPU instead of decode-slot demand. Figure~\ref{fig:flows} shows how \sys{} handles the three main kinds of session.
+
+\subsection{The emulated cluster}
+\label{sec:emu}
+
+We had one laptop with one 12\,GB GPU, not a cluster. That GPU holds a single Qwen-7B worker with room for about two 16k-token requests, so it could not host the several inference workers that placement needs. We therefore emulated the cluster on that machine. The goal was to keep real everything \sys{} measures or decides on, and to model only the GPU, the agent's reasoning and the network. Table~\ref{tab:emu} summarizes the result, and Appendix~\ref{app:testbed} gives the commands.
+
+\textbf{Nodes.} Each node is a disjoint set of four cores: \code{gpu0} on cores 8--11, \code{gpu1} on 12--15, \code{cpu0} on 16--19 and \code{cpu1} on 20--23. These are the processor's E-cores. They come in clusters of four that share an L2 cache, so each node is exactly one cluster with its own L2. Every node runs its own tool node with \code{--cpuset}, which confines that node's Podman sandboxes to its cores through the cgroup cpuset controller. Tools on the same node therefore really compete for CPU, and tools on different nodes do not. The busy-core counts that the scheduler polls are real cgroup measurements. GPU nodes reserve one core for the engine.
+
+\textbf{Inference.} Each GPU node runs a mock worker pinned to its cores in place of vLLM. Like vLLM's engine core, one engine thread runs each step for the whole batch. A step burns 4\,ms of real CPU, then sleeps for the ``GPU'' part: 12\,ms per decode token, stretched by 15\% for each extra sequence in the batch, plus 40\,ms per 1k uncached prompt tokens for requests that just joined. A worker has 4 decode slots (8 in the CPU-bound runs), and extra requests wait in its queue. Its prefix cache is an LRU over message prefixes, capped at 33k tokens, which is the KV budget of the real model on our GPU. Replies are scripted, with a fixed length for each session type. All LLM calls pass through the real \sys{} router.
+
+\textbf{Agents.} The placement runs do not use mini-SWE-agent or a real model. A driver runs scripted sessions instead. Each session asks the real scheduler for a placement, creates a real sandbox on the chosen tool node, and alternates 8 LLM calls (10 for \emph{spiky}) with 8 MCP tool calls. The tools are synthetic. \emph{Build} runs four Python processes that each spin for 1--2\,s of CPU, and \emph{debug} runs one for 0.6\,s. \emph{Chat} runs \code{ls} and \code{echo}. \emph{Scan} hashes a 300\,MB dataset with \code{cat | sha256sum}. Arrivals are a seeded Poisson process.
+
+\textbf{Network and data.} All services talk over loopback HTTP. Only dataset copies are shaped: each upload is paced to a configured link speed (0.25 or 1\,Gb/s), and the scheduler's cost model is told that same speed. Datasets are random bytes, so btrfs cannot compress them.
+
+\textbf{What the nodes share.} The four nodes share one kernel and CPU scheduler, one L3 cache and memory bus, one power and thermal budget, one NVMe disk and page cache, and one Podman installation. The control plane runs on the eight faster P-cores, not on the nodes it manages: the scheduler, the router, the tool-node daemons, the MCP proxies and the \code{podman exec} clients they start.
+
+\begin{table}[!tb]
+  \centering\small
+  \caption{What is real and what is modeled in the emulated cluster.}
+  \label{tab:emu}
+  \setlength{\tabcolsep}{3pt}
+  \begin{tabular}{@{}>{\raggedright\arraybackslash}p{1.55cm}>{\raggedright\arraybackslash}p{4.45cm}>{\raggedright\arraybackslash}p{1.2cm}@{}}
+    \toprule
+    Part & In the emulation & Fidelity \\
+    \midrule
+    \sys{} services & Separate processes over HTTP, as deployed & real \\
+    Sandboxes & Rootless Podman, cgroup v2, cpuset per node & real \\
+    CPU contention & Within a node, on disjoint cores & real \\
+    GPU & Sleep: linear batch slowdown, 4 or 8 slots & modeled \\
+    KV cache & 33k-token LRU over message prefixes & modeled \\
+    Agent & Scripted replies and synthetic tools & modeled \\
+    Network & Loopback; only dataset copies paced & modeled \\
+    L3, DRAM, disk, power & One machine for all four nodes & shared \\
+    Control plane & On separate P-cores, not on the nodes & shared \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+  \centering
+  \input{figures/results.tex}
+  \caption{Scheduling results on the emulated cluster (seed 0; 40 sessions per policy, same arrivals). Gray: baselines; light: \sys{} counting sessions instead of GPU demand; maroon: full \sys{}. Lower is better.}
+  \label{fig:results}
+\end{figure*}
+
+\begin{figure*}[t]
+  \centering
+  \input{figures/workflows.tex}
+  \caption{How \sys{} handles three kinds of agent session, with the result for each.}
+  \label{fig:flows}
+\end{figure*}
+
+
+\begin{figure}[!tb]
+  \centering
+  \input{figures/timesplit.tex}
+  \caption{Where the time of real agent sessions goes (8 sessions). Unlike the tool-heavy workloads in~\cite{raj2026cpu}, ours spend most of their time in inference.}
+  \label{fig:split}
+\end{figure}
+
+\subsection{What agent steps look like (D1)}
+
+These results come from real vLLM runs, not from the emulation. Our real sessions (8 sessions, 92 tool calls) spent 76\% of their time on the GPU and 21\% in CPU tools (Figure~\ref{fig:split}). The classifier had a prediction ready before the call ran for 84 of the 92 calls. The other 8 were commands it had not yet seen. All 84 predictions matched the label measured after the call. It guessed the type of the \emph{next} call correctly 95\% of the time (Table~\ref{tab:acc}). The proxies add less than 0.5\,ms per call. Two caveats apply. ``Correct'' means agreeing with our own cgroup-based label, not with an independent ground truth such as eBPF. And these runs contain only four distinct commands (\code{ls}, \code{cat}, \code{echo}, \code{python -m unittest}). They show that the mechanism works, but not how accurate it is on varied workloads.
+
+\begin{table}[!tb]
+  \centering\small
+  \caption{Classifier accuracy on real runs (92 tool calls, 84 with a prediction), against the label measured after each call, compared with simple guesses.}
+  \label{tab:acc}
+  \begin{tabular}{@{}llr@{}}
+    \toprule
+    Question & Method & Correct \\
+    \midrule
+    Type of this call & rules + command history & 84/84 \\
+                      & most common type so far & 54\% \\
+    \midrule
+    Type of next call & next-step model         & 80/84 \\
+                      & same as previous call   & 2\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+
+\subsection{Scheduling (D2)}
+\label{sec:sched}
+
+\textbf{When the GPUs are the bottleneck} (about 95\% busy, Figure~\ref{fig:results}a), \sys{} cut the median session time from 109.2\,s with \code{least\_load} and 89.7\,s with \code{central\_fifo} to 69.7\,s, 36\% and 22\% faster. Slow LLM calls (P90) dropped from 17.7\,s to 7.7\,s. Sessions now wait at the scheduler, where waiting is cheap, instead of piling up inside the engine and evicting each other's cached prompts. Counting GPU demand instead of sessions explains the step from 78.4\,s to 69.7\,s. The tail moved much less than the median. Session P90 was 117.4\,s against 119.9\,s for \code{central\_fifo}, and throughput was unchanged (13.3 against 13.6--13.9 sessions per minute). So most of the gain comes from moving the waiting out of the engine, which shortens the typical session but not the slowest ones. This is our least certain result. It is one seed, and it uses a GPU overbooking factor of 1.4, chosen after the default of 2.0 admitted too much in an earlier run (84.4\,s). Its size also depends on our engine model (Section~\ref{sec:validity}).
+
+\textbf{When the CPUs are the bottleneck} (half the sessions are builds, Figure~\ref{fig:results}b), \sys{} cut slow tool calls (P90) from 6.46\,s to 4.10\,s and the median session time by 21\% compared with \code{central\_fifo}, while finishing the same number of sessions per minute as \code{least\_load}. Over three seeds the gain was smaller but held: tool P90 was 21\% lower.
+
+\subsection{Locality (D3a, D3b)}
+\label{sec:loc}
+
+\textbf{Data.} In the data-heavy mix, 40\% of sessions are \emph{scan} sessions. Each reads one of four 300\,MB datasets, and each dataset is stored on one node. A session placed elsewhere must first copy its dataset over an emulated 0.25\,Gb/s link, which takes about 10\,s. In seed 0, \sys{} ran all 18 scan sessions next to their data and copied nothing. \code{least\_load} and \code{central\_fifo} each did so for 9 of 18 and spent 84--92\,s copying data (Figure~\ref{fig:loc}). Over three seeds, \sys{} placed 47 of 47 scan sessions next to their data, against 22 of 47 for \code{least\_load}, which copied 1.5--2.4\,GB per run.
+
+Median session time fell from 72\,s to 55\,s (mean over three seeds), but most of that gap comes from admission control, not from locality. In seed 0, \sys{} without data awareness (\code{regal\_nodata}) already reached 54.4\,s, against 52.7\,s for full \sys{}. Data awareness mainly cut the tail: P90 fell from 92.5\,s to 85.1\,s (8\%). A 10\,s copy is small next to 50--80\,s sessions. So the robust result is the transfers that were removed, not the latency, and the latency gain should grow as datasets get larger relative to link speed.
+
+\begin{figure}[!tb]
+  \centering
+  \input{figures/locality.tex}
+  \caption{Data-heavy mix. Left: how many of the 18 scan sessions ran on the node holding their dataset (seed 0). Right: median latency of all sessions, mean of three seeds. Most of the right-hand gap comes from admission control, not from locality (see text).}
+  \label{fig:loc}
+\end{figure}
+
+
+\textbf{Cache.} This benchmark uses three mock workers with the same prefix-cache model (24 sessions of 12 calls each, three seeds). Keeping each session on its worker meant 2.6--3.0$\times$ less prompt processing than round robin or least-load routing. 88\% of prompt tokens came from cache, against 63--69\%, and the median first token arrived 22--32\% sooner. SGLang's smarter rule did worse: a shared system prompt made it send over half of all calls to one worker.
+
+\textbf{What did not help.} Predicting the load of running tools changed no decisions, and placing single tool calls instead of whole sessions did not beat session placement. Results also varied by up to 20\% between seeds, so we treat differences under 10\% as noise.
+
+% =====================================================================
+\section{What Generalizes Beyond the Emulation}
+\label{sec:validity}
+
+The emulation decides which effects can appear at all. For each result we ask what produced it on our testbed, and whether we expect it on separate machines with real GPUs. Table~\ref{tab:validity} gives the summary.
+
+\begin{table*}[t]
+  \centering\small
+  \caption{Which results we expect to carry over to a real cluster.}
+  \label{tab:validity}
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.5cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{2.1cm}@{}}
+    \toprule
+    Result & What produced it here & On a real cluster & Verdict \\
+    \midrule
+    D1: 84/84 correct, 80/84 next step & Real vLLM and real sandboxes; not emulated. Only four distinct commands; labels are our own measurement. & Mechanism holds; accuracy will be lower on varied commands. & Likely holds \\
+    D3b: every scan session local & Datasets reported by real tool nodes; deterministic placement rule. & Holds; copies cost more on shared real links, so locality is worth more. & Likely holds \\
+    D3a: 2.6--3.0$\times$ less prefill & Mock prefix cache (LRU, 33k tokens), 40\,ms per 1k prompt tokens. & Direction holds (vLLM caches prefixes); size depends on prompt lengths and cache pressure. & Direction holds \\
+    D2: tool P90 $-$21\% under CPU overload (3 seeds) & Real CPU contention on disjoint cores; synthetic spin-loop tools that are perfectly predictable. & Direction holds; real tools are less predictable, and their harness CPU lands on the node. & Likely, smaller \\
+    D2: session P50 $-$36\% when GPU-bound (1 seed) & Mock engine with linear batch slowdown and fixed slots; scheduler given the engine's exact constants; tuned overbooking. & Direction plausible; size uncertain. Real batching and preemption differ. & Partly artifact \\
+    D3b: data mix P50 72\,s $\to$ 55\,s & Mostly admission control; locality alone is about 2\,s at P50 and 8\% at P90. & The locality share grows with dataset size relative to link speed. & Gain is mostly admission \\
+    Engine slows only 5\% under 4$\times$ CPU load & Engine's CPU part is a 4\,ms busy loop with no memory traffic. & Probably not; real engines contend on memory, Python's lock and the tokenizer. & Artifact \\
+    Call-level placement does not pay & One Podman shared by all nodes; loopback copies; identical, evenly loaded nodes. & Open: per-node Podman helps it; real copies and real networks hurt it. & Open \\
+    \bottomrule
+  \end{tabularx}
+\end{table*}
+
+\textbf{Likely to hold.} Three results rest only on parts that are real in the emulation. Data-local placement depends on which datasets each tool node reports and on the scheduler's rule, so a real cluster would make the same choices. Real links are slower and shared, so the copies \sys{} avoids would cost more there. Pacing each upload separately also meant that concurrent copies never competed for the link, which, if anything, flattered the baselines. KV affinity relies on prefix caching, which vLLM really does, and needs no assumption about the network. Its size, however, follows from our cache model: prefixes match message by message, eviction is LRU, running requests pin no KV memory, and prefill is priced at 40\,ms per 1k tokens. The CPU-side gains come from real contention among real processes on real cores. Two things could shrink them. First, our build tools are spin loops whose demand is perfectly repeatable, while real compilers and test suites vary more, so the learned demand would be noisier. Second, the harness's 40--70\,ms of CPU per call runs on the control-plane cores here, whereas on a real node it lands on the node, which raises load mostly for light calls. The D1 results were not emulated at all, but they cover one task with four distinct commands.
+
+\textbf{Partly an artifact.} The GPU-bound gain is the headline number we are least sure of, for three reasons. First, the scheduler turns token counts into GPU time using exactly the mock engine's per-token constants, so its demand estimates were perfectly calibrated by construction. A real vLLM worker would need calibration, and its step time varies with batch composition, chunked prefill and preemption. Second, the mock's linear slowdown (15\% per extra sequence) and fixed slot count decide how much throughput is lost by admitting fewer sessions. Real continuous batching amortizes better, so holding work back may cost more there. Third, the overbooking factor was tuned and the run has one seed. We still expect the direction to hold: under overload, vLLM preempts requests and recomputes their KV cache, which makes piling sessions into the engine worse than in our model. The data-mix latency gain belongs here as well, because most of it is admission control. Our datasets also probably stayed in the shared page cache, so scans read memory instead of disk on every node. Cold reads on real disks would add about the same time under every policy.
+
+\textbf{Likely an artifact.} The finding that EEVDF shields the engine from busy tools reflects our engine model, which has none of the memory traffic, global-lock contention or tokenizer work that Raj et al.\ identify as the cause of starvation. We should not conclude that real GPU nodes are protected. For call-level placement, the emulation cuts both ways. The 2.4$\times$ slowdown of \code{ls} came from extra \code{podman exec} calls contending on the one Podman installation and control cores shared by all nodes, which separate machines would not share. But offloading on a real cluster would copy files over a real network, and our identical, evenly loaded nodes rarely had idle capacity next to a busy one, which is the case offloading needs. We treat this question as open, not settled.
+
+\textbf{Not tested.} We did not test stale scheduler state over a real network, node failures, more than four nodes or two inference workers, nodes with different CPU speeds, sessions longer than 10 steps, or real agents whose step counts vary. There is also statistical noise. With 40 sessions per run, P90 is the fourth-slowest session, and results varied by up to 20\% between seeds.
+
+\textbf{What a real-cluster run should check first.} In order of how much each could change our conclusions: (1) the GPU-bound comparison on two real vLLM workers, with per-token costs measured rather than assumed; (2) how much real build tools slow a real vLLM engine on the same node; (3) the data-heavy mix over real NICs, with concurrent copies; and (4) real tool workloads (\code{pip install}, \code{pytest}) in place of spin loops.
+
+% =====================================================================
+\section{What We Learned}
+\label{sec:lessons}
+
+Figure~\ref{fig:lessons} summarizes the lessons; the paragraphs below explain each one.
+
+\begin{figure}[!tb]
+  \centering
+  \input{figures/lessons.tex}
+  \caption{What we learned, at a glance.}
+  \label{fig:lessons}
+\end{figure}
+
+\lesson{The bottleneck depends on the workload.} Raj et al.\ found tools taking up to 88\% of the time; our agents spent 76\% on the GPU. A small model on a short coding task waits on the GPU, while a long tool chain on a fast GPU waits on the CPU. One cluster can serve both kinds at once. So a scheduler cannot assume which resource is scarce. It has to measure each workload and keep measuring.
+
+\lesson{Tool calls vary a lot, but the command tells you a lot.} The same \code{bash} tool runs both \code{ls} and a full test suite, so the tool's name says nothing about its cost. The command line does. After seeing a command twice, we could predict every later run of it. Agents are also repetitive (edit, test, read output), so the next step is easy to guess. This is the multi-level feedback queue idea of judging a job by its past, with the bonus that an agent shows its command before running it.
+
+\lesson{Measuring a sandbox is an OS problem.} Most of our debugging time went here. A command started with \code{podman exec} is charged to the container's cgroup, not to the process that started it (Figure~\ref{fig:cgroup}), so we measure the container and the harness separately. The harness has its own cost, and without separating it every tool looks CPU-heavy. Buffered writes show up only when the kernel flushes them, often during a later step. The file system can fool a benchmark too: btrfs compressed 200\,MB of zeros to 6.5\,MB, and \code{cp} copied no data at all, only references.
+
+\begin{figure}[!tb]
+  \centering
+  \input{figures/cgroup.tex}
+  \caption{Where the CPU time of one tool call ends up. The work is charged to the container's cgroup; the harness pays its own cost to start each command.}
+  \label{fig:cgroup}
+\end{figure}
+
+\lesson{Place the state, not the call.} Relaying one call to a remote tool node cost only 3.2\,ms over loopback, against 162\,ms for a typical tool step. A LAN hop adds about 0.1--0.5\,ms. What is expensive to move is the state the call needs: the cached conversation, the sandbox files and the data. We tried moving heavy calls to other nodes anyway. In our first version, the extra work per call made even \code{ls} 2.4$\times$ slower at P90, and no version beat placing whole sessions. Part of that cost comes from the emulation, where all nodes share one Podman installation (Section~\ref{sec:validity}).
+
+\lesson{Count what actually fills up.} Limiting the number of sessions per GPU treats a chat and a build the same. Counting how much of a decode slot each one uses does not, and that alone improved median latency from 78.4\,s to 69.7\,s. But how far to overbook the GPU is still a fixed number, and no single value worked in every scenario. It should adapt to signs of overload, the way TCP does.
+
+\lesson{Accurate is not the same as useful.} Our predictions were right 95--100\% of the time, yet they changed no placement, because no emulated node ever got full enough for them to matter. Extra information only pays off when a resource is actually contended.
+
+\lesson{The CPU scheduler protected our engine model.} We expected heavy tools to slow down the inference engine sharing their machine. With four times more work than cores, our mock engine slowed by only about 5\%, because Linux's EEVDF scheduler~\cite{eevdf} lets a mostly sleeping thread jump ahead when it wakes. On our testbed, keeping builds off GPU nodes mainly helped other tools. We trust this result least. The CPU part of our engine is a 4\,ms busy loop. It has no memory traffic, no contention for Python's global lock, and no separate tokenizer or API-server process, and those are where Raj et al.\ see the GPU starve. On a real GPU node, keeping builds away from the engine probably matters more than it did here.
+
+\lesson{Simple often wins, and the harness matters.} Sticking each session to one GPU beat a cleverer cache rule, and placing sessions beat placing calls. The harness brought its own surprises: vLLM could not parse the model's tool calls, greedy decoding made the model repeat itself, and Podman does not create a missing working directory. Watching the agent only at its two protocols kept \sys{} independent of such details.
+
+% =====================================================================
+\section{Connections to OS Concepts}
+
+Much of \sys{} turned out to be classic operating-system ideas applied at a new scale. Table~\ref{tab:os} lists the ones we used. The difference from a single kernel is that the ``process'' here is an agent session spread over a GPU, a sandbox and possibly a dataset on different machines, and that its behaviour has to be learned from outside, at the protocol boundary.
+
+\begin{table}[!tb]
+  \centering\small
+  \caption{OS concepts and where they appear in \sys{}.}
+  \label{tab:os}
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}>{\raggedright\arraybackslash}p{2.75cm}>{\raggedright\arraybackslash}p{4.7cm}@{}}
+    \toprule
+    OS concept & In \sys{} \\
+    \midrule
+    Multi-level feedback queue & Classify steps as CPU or I/O by their past behaviour \\
+    Admission control & Start a session only when GPU slots and cores are free \\
+    Separate run queues & Heavy and light queues, so builds never block chats \\
+    Cache affinity & Keep each session on the GPU that caches its prompt \\
+    cgroups and \code{/proc} & Measure each sandbox's CPU and I/O \\
+    Little's law & Per-session core shares add up to node load \\
+    Ski rental & Wait for the node with the data, at most as long as a copy \\
+    Fair CPU scheduling (EEVDF) & Protected our engine model from busy tools \\
+    Congestion control & Planned: adapt GPU overbooking to queue length \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+% =====================================================================
+\section{Limitations and Future Work}
+
+The main limitation is the emulated cluster. Section~\ref{sec:emu} describes it, and Section~\ref{sec:validity} sorts our results by how much they depend on it. Beyond the emulation, D1 was tested on one agent task with one harness. The placement runs used scripted sessions of 8--10 steps, 40 sessions per run, and one to three seeds. The heterogeneity in our title is only GPU versus CPU-only nodes: all emulated nodes have identical cores. Next we want to adapt GPU overbooking to vLLM's queue length, run on several real machines (starting with the checks listed in Section~\ref{sec:validity}), try a second harness, keep the cache alive during tool calls~\cite{abhyankar2024infercept}, and add our stretch goal: compliance-aware scheduling, where rules about data and trust first limit which nodes a session may use~\cite{capagent2026,ocl2026,embodied2026}. Figure~\ref{fig:compliance} sketches the idea.
+
+\begin{figure}[!tb]
+  \centering
+  \input{figures/compliance.tex}
+  \caption{Planned compliance-aware scheduling: policy first narrows the allowed nodes, then normal placement runs inside that set.}
+  \label{fig:compliance}
+\end{figure}
+
+
+\section{Conclusion}
+
+\sys{} brings CPU/GPU-aware scheduling of AI agents from one machine to a small cluster without changing the agent. Watching two protocols was enough to tell what each step needs before it runs, and learning each workload's demand made scheduling faster than load-only and centralized baselines on our emulated cluster. The locality and CPU-side results rest on mechanisms the emulation reproduces faithfully. The size of the GPU-side gain still has to be confirmed on real machines. The main lesson: place the state a session builds up, and hold new work back based on the resource that is actually full.
+
+For anyone building agent infrastructure, our advice is simple: measure each workload before deciding what to optimize, keep each session close to its cache and data, and judge every extra signal by whether it changes a decision when resources are tight. Agents look like a new kind of workload, but the questions they raise are old ones, and the OS toolbox already holds most of the answers.
+
+% =====================================================================
+\clearpage
+{\small
+\bibliographystyle{unsrtnat}
+\bibliography{refs}}
+
+\onecolumn
+\appendix
+\input{appendix.tex}
+
+\end{document}

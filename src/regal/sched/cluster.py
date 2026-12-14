@@ -23,7 +23,8 @@ prefill time per 1k uncached tokens convert a session's token counts into GPU se
 A worker entry may be a URL or an object with ``url`` and any of these keys (``slots``,
 ``kv_sessions``, ``tpot_ms``, ``prefill_ms_per_1k``, ``max_sessions``). ``router`` is the
 ``regal-router`` whose per-session usage teaches GPU demand. ``link_bps`` is the bandwidth
-a dataset is fetched at when a node doesn't hold it.
+a dataset is fetched at when a node doesn't hold it, and the bandwidth a sandbox's
+working directory is copied at when one tool call runs on another node.
 """
 
 from __future__ import annotations
@@ -57,9 +58,24 @@ class NodeState:
     datasets: dict[str, int] = field(default_factory=dict)  # held, bytes
     # datasets sessions placed here will fetch: name -> monotonic time of placement
     incoming: dict[str, float] = field(default_factory=dict)
+    # tool calls the scheduler admitted here and that haven't finished: call -> cores
+    calls: dict[str, float] = field(default_factory=dict)
+    # ... and when each is expected to finish (monotonic)
+    call_ends: dict[str, float] = field(default_factory=dict)
 
     def holds(self, dataset: str) -> bool:
         return dataset in self.datasets or dataset in self.incoming
+
+    def call_load(self) -> float:
+        """Cores busy with tool calls right now, for call-level placement. The sandboxes'
+        CPU is all tool calls, so the freshest signals win: the calls admitted here and
+        not finished (exact, this scheduler's own ledger) and the cores the node's calls
+        in flight are predicted to use (D1, last poll). The 5 s measurement is the
+        fallback for tool nodes without D1."""
+        ledger = sum(self.calls.values())
+        if self.inflight_cores is None:
+            return max(ledger, self.busy_cores or 0.0)
+        return max(ledger, self.inflight_cores)
 
     @property
     def predicted_cores(self) -> float:
@@ -93,6 +109,8 @@ class NodeState:
             "inflight_cores": self.inflight_cores,
             "datasets": sorted(self.datasets),
             "incoming": sorted(self.incoming),
+            "calls": len(self.calls),
+            "call_cores": round(sum(self.calls.values()), 3),
         }
 
 
@@ -186,6 +204,11 @@ class Cluster:
             raise ValueError("node names must be unique")
         return cls(nodes, workers, token, router=config.get("router"),
                    link_bps=float(config.get("link_bps", 125e6)))  # fmt: skip
+
+    def node_of(self, tool_node: str | None) -> NodeState | None:
+        """The node whose tool node has this base URL."""
+        url = (tool_node or "").rstrip("/")
+        return next((n for n in self.nodes.values() if n.tool_node == url), None)
 
     def dataset_bytes(self, name: str) -> int:
         """Size of a dataset, as reported by any node holding it (0 if none does)."""

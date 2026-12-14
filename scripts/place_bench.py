@@ -28,6 +28,8 @@ Types:
     build   tool-heavy:   CPU bursts of 4 processes x ``--burst-s`` CPU seconds, short replies
     debug   mixed:        single-process CPU steps, medium replies
     chat    inference-heavy: trivial tools, long replies
+    spiky   tool-heavy, short: 0.4 CPU s x 4-process bursts between trivial steps; off
+            unless --mix gives it a weight
     scan    data-heavy:   reads one of ``--datasets`` datasets (``--dataset-mb`` MB each) at
                           /data/<name>, plus a CPU step; medium replies. Off unless --mix
                           gives it a weight.
@@ -39,7 +41,11 @@ of staged data kept per node, LRU), which is counted in its latency. Uploads are
 also the bandwidth the scheduler's cost model assumes.
 
 Each tool node's MCP proxies share an approach-C profile, so in-flight calls carry
-predicted cores (D1). No session tells the scheduler its demand: it learns each type's
+predicted cores (D1). Under ``regal_calls`` the tool nodes also ask the scheduler about
+every call predicted to use ``--offload-min-cores`` or more, and sandboxes are created
+with ``offload: true`` (every session keeps its state under its working directory), so a
+heavy call may wait for CPU at home or run in a satellite sandbox on another node; the
+report adds what the calls did. No session tells the scheduler its demand: it learns each type's
 demand from released sandboxes (a workload never seen counts as ``--prior-cores``).
 Report: ``traces/place-bench-<time>/report.txt``.
 """
@@ -103,7 +109,7 @@ class SessionType:
 def session_types(burst_s: float, mix: dict[str, float], token_scale: float) -> list[SessionType]:
     types = _base_types(burst_s)
     for t in types:
-        t.weight = mix.get(t.name, t.weight)
+        t.weight = mix.get(t.name, 0.0)  # types the mix doesn't name don't run
         t.max_tokens = max(1, round(t.max_tokens * token_scale))
     return types
 
@@ -124,6 +130,15 @@ def _base_types(burst_s: float) -> list[SessionType]:
         ),  # fmt: skip
         SessionType("debug", 8, 120, [BURN.format(s=0.6, n=1), "ls /usr/lib"], 0.30),
         SessionType("chat", 8, 300, ["ls /", "echo ok"], 0.35),
+        # Short, spiky 4-process bursts: a node's 5 s busy-core window lags them, the
+        # classifier's in-flight predictions (D1) don't.
+        SessionType(
+            "spiky",
+            10,
+            40,
+            [BURN.format(s=0.4, n=4), "ls /", BURN.format(s=0.4, n=4), "echo ok"],
+            0.0,
+        ),
         SessionType(
             "scan",
             8,
@@ -154,6 +169,8 @@ class SessionResult:
     llm_ms: list[float] = field(default_factory=list)
     tool_ms: list[tuple[str, float]] = field(default_factory=list)
     error: str | None = None
+    offloaded: int = 0  # tool calls that ran on another node (regal_calls)
+    sync_s: float = 0.0  # ... and the time spent copying the working directory
 
 
 def free_port() -> int:
@@ -241,6 +258,7 @@ def run_session(
     model: str,
     archives: Path,
     link_bps: float | None = None,
+    offload: bool = False,
 ) -> None:
     time.sleep(max(0.0, t0 + r.arrival - time.monotonic()))
     sandbox = None
@@ -266,7 +284,8 @@ def run_session(
                                                limit_bps=link_bps)  # fmt: skip
                 r.stage_ms = (time.monotonic() - a) * 1000
             sandbox = node.create(r.session, image=image, cpus=4, memory="1g",
-                                  datasets=[r.dataset] if r.dataset else None)["id"]  # fmt: skip
+                                  datasets=[r.dataset] if r.dataset else None,
+                                  offload=offload or None)["id"]  # fmt: skip
             mcp = McpHttpClient(node.mcp_url(sandbox))
             mcp.initialize()
             msgs = [{"role": "system", "content": SYSTEM},
@@ -296,6 +315,9 @@ def run_session(
                         {"role": "user", "content": output},
                     ]
             mcp.close()
+            if offload:
+                off = node.http.get(f"/v1/sandboxes/{sandbox}").json().get("offloads") or {}
+                r.offloaded, r.sync_s = off.get("calls", 0), off.get("sync_s", 0.0)
         finally:
             if sandbox:
                 node.delete(sandbox)
@@ -315,7 +337,7 @@ def run_session(
                 pass
 
 
-KINDS = ("build", "debug", "chat", "scan")
+KINDS = ("build", "debug", "chat", "spiky", "scan")
 
 
 def make_datasets(root: Path, n: int, mb: int) -> None:
@@ -363,16 +385,23 @@ def run_policy(policy: str, args, out: Path, schedule, types: dict[str, SessionT
     }
     tool_nodes, workers = {}, {}
     datasets = out / "datasets"
+    sport = free_port()
+    sched = f"http://127.0.0.1:{sport}"
+    calls = policy == "regal_calls"  # call-level placement: tool nodes ask the scheduler
     try:
         for idx, (name, cls, cpus, has_worker) in enumerate(NODES):
             tport = free_port()
+            call_opts = []
+            if calls:
+                call_opts = ["--scheduler", sched, "--advertise", f"http://127.0.0.1:{tport}",
+                             "--offload-min-cores", str(args.offload_min_cores)]  # fmt: skip
             pinned = [a for i in range(args.datasets) if i % len(NODES) == idx
                       for a in ("--dataset", f"ds{i}={datasets / f'ds{i}'}")]  # fmt: skip
             services.append(Service(f"tool-{name}", [
                 py, "-m", "regal.tools.node", "--port", str(tport), "--node-id", name,
                 "--out", str(pdir / f"tool-{name}"), "--cpuset", cpus, "--max-sandboxes", "24",
                 "--interval-ms", "50", "--profile", str(pdir / "profile.jsonl"),
-                "--dataset-cache", f"{args.dataset_cache_mb}m", *pinned,
+                "--dataset-cache", f"{args.dataset_cache_mb}m", *pinned, *call_opts,
             ], pdir, CONTROL_CPUS))  # fmt: skip
             tool_nodes[name] = f"http://127.0.0.1:{tport}"
             node = {"name": name, "class": cls, "tool_node": tool_nodes[name]}
@@ -399,14 +428,14 @@ def run_policy(policy: str, args, out: Path, schedule, types: dict[str, SessionT
         ], pdir, CONTROL_CPUS))  # fmt: skip
         wait_http(f"{router}/readyz", "router")
         (pdir / "cluster.json").write_text(json.dumps(cluster, indent=2))
-        sport = free_port()
         services.append(Service("scheduler", [
             py, "-m", "regal.sched.service", "--cluster", str(pdir / "cluster.json"),
             "--policy", policy, "--port", str(sport), "--log", str(pdir / "sched.jsonl"),
             "--prior-cores", str(args.prior_cores), "--overcommit", str(args.overcommit),
             "--light-cores", str(args.light_cores), "--gpu-overcommit", str(args.gpu_overcommit),
+            *(["--max-call-wait-s", str(args.max_call_wait_s)]
+              if args.max_call_wait_s is not None else []),
         ], pdir, CONTROL_CPUS))  # fmt: skip
-        sched = f"http://127.0.0.1:{sport}"
         wait_http(f"{sched}/healthz", "scheduler")
         time.sleep(2)  # a couple of tool-node polls
 
@@ -416,7 +445,8 @@ def run_policy(policy: str, args, out: Path, schedule, types: dict[str, SessionT
         t0 = time.monotonic()
         threads = [threading.Thread(target=run_session, daemon=True,
                                     args=(r, types[r.kind], sched, router, t0, args.image,
-                                          "mock/bench", datasets, args.link_gbps * 125e6))
+                                          "mock/bench", datasets, args.link_gbps * 125e6,
+                                          calls))
                    for r in results]  # fmt: skip
         for t in threads:
             t.start()
@@ -449,6 +479,7 @@ def run_policy(policy: str, args, out: Path, schedule, types: dict[str, SessionT
             for n, v in watch.samples.items()
         },  # fmt: skip
         "learned": state.get("demand", {}),
+        "calls": state.get("calls", {}),
         "stopped_cleanly": all(c in (0, -signal.SIGTERM) for c in codes.values()),
     }
 
@@ -486,6 +517,9 @@ def summarize(run: dict) -> dict:
         "node_busy_max": {n: x for n, (_, x) in run["node_busy"].items()},
         "placed": {k: dict(Counter(r.node for r in ok if r.kind == k)) for k in KINDS},
         "learned": run["learned"],
+        "calls": run.get("calls", {}).get("admitted", {}),
+        "offloaded": sum(r.offloaded for r in ok),
+        "sync_s": sum(r.sync_s for r in ok),
     }
 
 
@@ -543,6 +577,17 @@ def report(runs: list[dict], args, n: int) -> str:
             lines.append(f"  {run['policy']:14} local {local}/{len(rs)}  staged "
                          f"{sum(r.staged for r in rs)}  stage {pct(st, .5):.2f} / "
                          f"{pct(st, .9):.2f} / {sum(st):.1f}")  # fmt: skip
+    if any((run.get("calls") or {}).get("admitted") for run in runs):
+        lines += ["", "Tool calls placed by the scheduler (regal_calls): by reason; calls run "
+                  "on another node; time copying working directories (s):"]  # fmt: skip
+        for run in runs:
+            adm = (run.get("calls") or {}).get("admitted") or {}
+            if not adm:
+                continue
+            rs = [r for r in run["results"] if r.error is None]
+            reasons = " ".join(f"{k}:{v}" for k, v in sorted(adm.items()))
+            moved, sync = sum(r.offloaded for r in rs), sum(r.sync_s for r in rs)
+            lines.append(f"  {run['policy']:14} {reasons}  offloaded {moved}  sync {sync:.1f}")
     lines += ["", "Node CPU busy (cores, mean / max of 1 s samples) and learned demand "
               "(cores; gpu = decode slots):"]  # fmt: skip
     for run in runs:
@@ -598,6 +643,12 @@ def main() -> None:
                     help="bandwidth the scheduler assumes for fetching a dataset")  # fmt: skip
     ap.add_argument("--keep-datasets", action="store_true",
                     help="keep the generated datasets in the output directory")  # fmt: skip
+    ap.add_argument("--offload-min-cores", type=float, default=1.5,
+                    help="regal_calls: calls predicted to use this many cores ask the "
+                    "scheduler where to run")  # fmt: skip
+    ap.add_argument("--max-call-wait-s", type=float,
+                    help="regal_calls: longest a call may wait for room (0: never wait; "
+                    "run at home or on another node)")  # fmt: skip
     ap.add_argument("--image", default="docker.io/library/python:3.12-slim")
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
